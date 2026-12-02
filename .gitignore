@@ -1,0 +1,11 @@
+/target
+/cache
+/check.log
+/build.log
+/app.out.log
+/app.err.log
+
+# OS noise
+Thumbs.db
+desktop.ini
+.DS_Store

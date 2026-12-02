@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="48" viewBox="0 0 1200 48" role="img" aria-label="Decorative divider">
+  <path d="M0 24H540" stroke="#3a3a3a" stroke-width="1"/>
+  <path d="M660 24H1200" stroke="#3a3a3a" stroke-width="1"/>
+  <rect x="586" y="10" width="28" height="28" rx="6" fill="none" stroke="#4a4a4a" stroke-width="1"/>
+  <g transform="translate(592 16) scale(0.25)">
+    <path d="M45 18C35 12 22 15 20 24C18 33 30 32 38 35C46 38 47 48 39 51C31 54 22 52 18 47"
+          stroke="#d8d8d8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+</svg>

@@ -1,0 +1,17 @@
+[package]
+name = "seshat-native"
+version = "0.1.0"
+edition = "2024"
+description = "Seshat Archive - a native desktop reader for exported Patreon channels"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui_extras = { version = "0.38", features = ["all_loaders"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+serde_json = "1"
+ureq = "2.12"
+url = "2"
+
+[profile.release]
+opt-level = 2
+lto = "thin"

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="420" viewBox="0 0 1600 420" role="img" aria-labelledby="title desc">
+  <title id="title">Seshat Archive</title>
+  <desc id="desc">Monochrome banner for Seshat Archive, a native desktop reader for exported Patreon channels.</desc>
+  <defs>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fade" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1c1c1c" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1600" height="420" fill="#0b0b0b"/>
+  <rect width="1600" height="420" fill="url(#grid)"/>
+  <ellipse cx="1290" cy="200" rx="360" ry="260" fill="url(#glow)"/>
+
+  <!-- concentric archive rings -->
+  <g fill="none" stroke="#2a2a2a" stroke-width="1.25">
+    <circle cx="1320" cy="210" r="70"/>
+    <circle cx="1320" cy="210" r="120"/>
+    <circle cx="1320" cy="210" r="170"/>
+    <circle cx="1320" cy="210" r="220"/>
+  </g>
+
+  <!-- seven-pointed star -->
+  <g transform="translate(1320 210)">
+    <path d="M0 -96 L13.9 -30.5 L83.4 -46.4 L37.4 5.7 L84 56.4 L14.4 39.5 L0 105 L-14.4 39.5 L-84 56.4 L-37.4 5.7 L-83.4 -46.4 L-13.9 -30.5 Z"
+          fill="#ffffff" fill-opacity="0.05" stroke="#6d6d6d" stroke-width="1.5" stroke-linejoin="round"/>
+    <circle cx="0" cy="0" r="3" fill="#8a8a8a"/>
+  </g>
+
+  <!-- archive stack -->
+  <g fill="#3a3a3a">
+    <rect x="1190" y="368" width="260" height="6" rx="3"/>
+    <rect x="1214" y="382" width="212" height="6" rx="3"/>
+    <rect x="1240" y="396" width="160" height="6" rx="3"/>
+  </g>
+
+  <!-- logo mark -->
+  <circle cx="150" cy="210" r="82" fill="none" stroke="#3a3a3a" stroke-width="1.5"/>
+  <circle cx="150" cy="210" r="74" fill="#0f0f0f" stroke="#7a7a7a" stroke-width="1.5"/>
+  <g transform="translate(79 139) scale(2.22)">
+    <path d="M45 18C35 12 22 15 20 24C18 33 30 32 38 35C46 38 47 48 39 51C31 54 22 52 18 47"
+          stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+
+  <!-- wordmark -->
+  <text x="272" y="196" fill="#f4f4f4" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif"
+        font-size="88" font-weight="600" letter-spacing="14">SESHAT</text>
+  <text x="276" y="246" fill="#9a9a9a" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif"
+        font-size="24" font-weight="500" letter-spacing="12">ARCHIVE</text>
+  <text x="276" y="298" fill="#c4c4c4" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif"
+        font-size="17" letter-spacing="0.6">A native desktop reader for exported Patreon channels.</text>
+
+  <!-- meta -->
+  <text x="1524" y="54" text-anchor="end" fill="#6f6f6f"
+        font-family="Cascadia Mono, Consolas, monospace" font-size="13" letter-spacing="2">NATIVE / RUST / EGUI</text>
+  <text x="1524" y="76" text-anchor="end" fill="#4d4d4d"
+        font-family="Cascadia Mono, Consolas, monospace" font-size="12" letter-spacing="2">v0.1.0</text>
+  <path d="M0 419H1600" stroke="#252525" stroke-width="1"/>
+  <path d="M0 0H420" stroke="url(#fade)" stroke-width="2"/>
+</svg>

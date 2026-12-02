@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" role="img" aria-labelledby="title desc">
+  <title id="title">Source map</title>
+  <desc id="desc">Horizontal bar chart of Rust source lines by module: main.rs 1735, catalog.rs 592, player.rs 163, model.rs 128.</desc>
+  <defs>
+    <linearGradient id="bar1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#c9c9c9"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="440" rx="16" fill="#0b0b0b" stroke="#242424"/>
+  <text x="56" y="70" fill="#f2f2f2" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif"
+        font-size="26" font-weight="600" letter-spacing="8">SOURCE MAP</text>
+  <text x="56" y="99" fill="#8a8a8a" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif"
+        font-size="14">2,618 lines of Rust, by module.</text>
+  <text x="1144" y="70" text-anchor="end" fill="#5c5c5c"
+        font-family="Cascadia Mono, Consolas, monospace" font-size="12" letter-spacing="2">src /</text>
+
+  <g stroke="#1d1d1d" stroke-width="1">
+    <path d="M260 120V380"/>
+    <path d="M450 120V380"/>
+    <path d="M640 120V380"/>
+    <path d="M830 120V380"/>
+    <path d="M1020 120V380"/>
+  </g>
+  <g fill="#4a4a4a" font-family="Cascadia Mono, Consolas, monospace" font-size="11" text-anchor="middle">
+    <text x="450" y="400">25%</text>
+    <text x="640" y="400">50%</text>
+    <text x="830" y="400">75%</text>
+    <text x="1020" y="400">100%</text>
+  </g>
+
+  <g font-family="Cascadia Mono, Consolas, monospace" font-size="14" fill="#d6d6d6" text-anchor="end">
+    <text x="240" y="148">main.rs</text>
+    <text x="240" y="213">catalog.rs</text>
+    <text x="240" y="278">player.rs</text>
+    <text x="240" y="343">model.rs</text>
+  </g>
+
+  <rect x="260" y="128" width="504" height="26" rx="4" fill="url(#bar1)"/>
+  <rect x="260" y="193" width="172" height="26" rx="4" fill="#b9b9b9"/>
+  <rect x="260" y="258" width="47" height="26" rx="4" fill="#8e8e8e"/>
+  <rect x="260" y="323" width="37" height="26" rx="4" fill="#6a6a6a"/>
+
+  <g font-family="Cascadia Mono, Consolas, monospace" font-size="12" fill="#a8a8a8">
+    <text x="780" y="147">1,735 · 66.3%</text>
+    <text x="448" y="212">592 · 22.6%</text>
+    <text x="323" y="277">163 · 6.2%</text>
+    <text x="313" y="342">128 · 4.9%</text>
+  </g>
+
+  <text x="56" y="424" fill="#4f4f4f" font-family="Cascadia Mono, Consolas, monospace" font-size="11" letter-spacing="1">MEASURED FROM THE CURRENT TREE · RUST 2024</text>
+</svg>
