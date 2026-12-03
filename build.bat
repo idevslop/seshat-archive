@@ -7,5 +7,5 @@ if errorlevel 1 (
   exit /b 1
 )
 echo.
-echo Built: %~dp0target\release\seshat-native.exe
+echo Built: %~dp0target\release\SeshatArchive.exe
 pause

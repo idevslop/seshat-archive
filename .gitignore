@@ -1,5 +1,8 @@
 /target
 /cache
+/tools
+/browser-profile
+/settings.json
 /check.log
 /build.log
 /app.out.log

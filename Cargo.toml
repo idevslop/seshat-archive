@@ -1,16 +1,25 @@
 [package]
-name = "seshat-native"
+name = "SeshatArchive"
 version = "0.1.0"
 edition = "2024"
 description = "Seshat Archive - a native desktop reader for exported Patreon channels"
+
+[[bin]]
+name = "SeshatArchive"
+path = "src/main.rs"
+
+[build-dependencies]
+winres = "0.1"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", features = ["all_loaders"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+rfd = "0.18"
 serde_json = "1"
 ureq = "2.12"
 url = "2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [profile.release]
 opt-level = 2

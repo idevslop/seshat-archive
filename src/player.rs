@@ -43,7 +43,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
     is_executable(&path).then_some(path)
 }
 
-pub fn find_player() -> Option<PlayerKind> {
+fn find_mpv() -> Option<PlayerKind> {
     if let Some(path) = env_path("MPV_PATH") {
         return Some(PlayerKind::Mpv(path));
     }
@@ -63,14 +63,17 @@ pub fn find_player() -> Option<PlayerKind> {
             return Some(PlayerKind::Mpv(candidate));
         }
     }
+    None
+}
 
+fn find_ffplay() -> Option<PlayerKind> {
     if let Some(path) = env_path("FFPLAY_PATH") {
         return Some(PlayerKind::Ffplay(path));
     }
-    if let Some(path) = find_in_path(&["ffplay.exe"]) {
-        return Some(PlayerKind::Ffplay(path));
-    }
+    find_in_path(&["ffplay.exe"]).map(PlayerKind::Ffplay)
+}
 
+fn find_vlc() -> Option<PlayerKind> {
     if let Some(path) = env_path("VLC_PATH") {
         return Some(PlayerKind::Vlc(path));
     }
@@ -87,6 +90,21 @@ pub fn find_player() -> Option<PlayerKind> {
         }
     }
     None
+}
+
+pub fn find_player() -> Option<PlayerKind> {
+    find_mpv().or_else(find_ffplay).or_else(find_vlc)
+}
+
+pub fn find_player_for(preference: &str) -> Option<PlayerKind> {
+    let preferred = match preference {
+        "embedded" => find_mpv(),
+        "mpv" => find_mpv(),
+        "ffplay" => find_ffplay(),
+        "vlc" => find_vlc(),
+        _ => find_mpv().or_else(find_player),
+    };
+    preferred.or_else(find_player)
 }
 
 fn windows_no_console(command: &mut Command) {

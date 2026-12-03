@@ -1,0 +1,903 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::SystemTime;
+
+use serde_json::Value;
+
+pub const DOWNLOADER_REPO: &str = "https://github.com/AlexCSDev/PatreonDownloader";
+pub const FFMPEG_REPO: &str = "https://github.com/FFmpeg-Builds/FFmpeg-Builds";
+pub const FFMPEG_SITE: &str = "https://ffmpeg.org";
+
+const USER_AGENT: &str = "SeshatArchive/0.1 (+https://github.com/AlexCSDev/PatreonDownloader)";
+const DOWNLOADER_API: &str =
+    "https://api.github.com/repos/AlexCSDev/PatreonDownloader/releases/latest";
+const FFMPEG_API: &str = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Downloader,
+    Ffmpeg,
+}
+
+impl Tool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Downloader => "PatreonDownloader",
+            Self::Ffmpeg => "FFmpeg",
+        }
+    }
+}
+
+pub enum InstallEvent {
+    Progress(f32, String),
+    Done(Result<PathBuf, String>),
+}
+
+pub enum RunEvent {
+    Done(Result<PathBuf, String>),
+}
+
+pub enum UpdateEvent {
+    Status(String),
+    Done(Result<usize, String>),
+}
+
+pub enum ConvertEvent {
+    Progress(f32, String),
+    Done(Result<usize, String>),
+}
+
+pub fn tools_root() -> PathBuf {
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        PathBuf::from(app_data).join("SeshatArchive").join("tools")
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools")
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+fn find_in_tree(root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 || !root.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if path
+                .file_name()
+                .map(|file_name| file_name.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+            {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            if let Some(found) = find_in_tree(&path, name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_downloader() -> Option<PathBuf> {
+    find_in_tree(
+        &tools_root().join("PatreonDownloader"),
+        "PatreonDownloader.App.exe",
+        5,
+    )
+    .or_else(|| find_in_path("PatreonDownloader.App.exe"))
+}
+
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("FFMPEG_PATH") {
+        let path = PathBuf::from(path);
+        if is_executable(&path) {
+            return Some(path);
+        }
+    }
+    find_in_tree(&tools_root().join("FFmpeg"), "ffmpeg.exe", 6)
+        .or_else(|| find_in_path("ffmpeg.exe"))
+}
+
+fn windows_no_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn github_asset(api: &str, wants: impl Fn(&str) -> bool) -> Result<(String, String), String> {
+    let response = ureq::get(api)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|error| format!("Could not contact GitHub: {error}"))?;
+    let body = response
+        .into_string()
+        .map_err(|error| format!("Could not read GitHub response: {error}"))?;
+    let value = serde_json::from_str::<Value>(&body)
+        .map_err(|error| format!("GitHub returned unreadable release data: {error}"))?;
+    let assets = value
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "The latest release has no downloadable files.".to_owned())?;
+    let mut fallback = None;
+    for asset in assets {
+        let name = asset
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let url = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if url.is_empty() || !name.to_lowercase().ends_with(".zip") {
+            continue;
+        }
+        if wants(name) {
+            return Ok((name.to_owned(), url.to_owned()));
+        }
+        fallback.get_or_insert((name.to_owned(), url.to_owned()));
+    }
+    fallback.ok_or_else(|| "The latest release does not include a Windows ZIP archive.".to_owned())
+}
+
+fn download_zip(url: &str, destination: &Path, send: &impl Fn(InstallEvent)) -> Result<(), String> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create download folder: {error}"))?;
+    }
+    let response = ureq::get(url)
+        .set("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|error| format!("Could not download the release: {error}"))?;
+    let total = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok());
+    let mut reader = response.into_reader();
+    let mut file = File::create(destination)
+        .map_err(|error| format!("Could not create the download file: {error}"))?;
+    let mut buffer = [0_u8; 128 * 1024];
+    let mut downloaded = 0_u64;
+    let mut reported = 0_u64;
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("Download interrupted: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])
+            .map_err(|error| format!("Could not write the download file: {error}"))?;
+        downloaded += read as u64;
+        if downloaded - reported >= 512 * 1024 || read < buffer.len() {
+            reported = downloaded;
+            let fraction = total
+                .map(|total| (downloaded as f32 / total.max(1) as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            send(InstallEvent::Progress(
+                fraction,
+                format!(
+                    "Downloading {:.1} MB...",
+                    downloaded as f64 / (1024.0 * 1024.0)
+                ),
+            ));
+        }
+    }
+    if downloaded == 0 {
+        return Err("The downloaded release was empty.".to_owned());
+    }
+    Ok(())
+}
+
+fn extract_zip(zip: &Path, destination: &Path) -> Result<(), String> {
+    let pending = destination.with_extension("installing");
+    if pending.exists() {
+        fs::remove_dir_all(&pending)
+            .map_err(|error| format!("Could not clear the previous install: {error}"))?;
+    }
+    fs::create_dir_all(&pending)
+        .map_err(|error| format!("Could not create the tool folder: {error}"))?;
+    let mut command = Command::new("tar.exe");
+    command.arg("-xf").arg(zip).arg("-C").arg(&pending);
+    windows_no_console(&mut command);
+    let status = command
+        .status()
+        .map_err(|error| format!("Could not extract the release: {error}"))?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&pending);
+        return Err("The release archive could not be extracted.".to_owned());
+    }
+    if destination.exists() {
+        fs::remove_dir_all(destination)
+            .map_err(|error| format!("Could not replace the existing tool: {error}"))?;
+    }
+    fs::rename(&pending, destination)
+        .map_err(|error| format!("Could not finish installing the tool: {error}"))?;
+    Ok(())
+}
+
+fn install_inner(tool: Tool, send: &impl Fn(InstallEvent)) -> Result<PathBuf, String> {
+    send(InstallEvent::Progress(
+        0.0,
+        format!("Looking up the latest {} release...", tool.label()),
+    ));
+    let (asset_name, url) = match tool {
+        Tool::Downloader => github_asset(DOWNLOADER_API, |name| {
+            let name = name.to_lowercase();
+            name.contains("win") && name.ends_with(".zip")
+        })?,
+        Tool::Ffmpeg => github_asset(FFMPEG_API, |name| {
+            let name = name.to_lowercase();
+            name.contains("win64") && name.ends_with("gpl.zip")
+        })?,
+    };
+
+    let downloads = tools_root().join("downloads");
+    let zip_path = downloads.join(&asset_name);
+    let _ = fs::remove_file(&zip_path);
+    download_zip(&url, &zip_path, send)?;
+
+    send(InstallEvent::Progress(
+        1.0,
+        "Extracting release...".to_owned(),
+    ));
+    let destination = tools_root().join(match tool {
+        Tool::Downloader => "PatreonDownloader",
+        Tool::Ffmpeg => "FFmpeg",
+    });
+    let extract_result = extract_zip(&zip_path, &destination);
+    let _ = fs::remove_file(&zip_path);
+    extract_result?;
+
+    let executable = match tool {
+        Tool::Downloader => find_in_tree(&destination, "PatreonDownloader.App.exe", 6),
+        Tool::Ffmpeg => find_in_tree(&destination, "ffmpeg.exe", 6),
+    }
+    .ok_or_else(|| {
+        format!(
+            "{} was installed but its executable was not found.",
+            tool.label()
+        )
+    })?;
+    Ok(executable)
+}
+
+pub fn start_install(tool: Tool) -> Receiver<InstallEvent> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let sender_for_progress = sender.clone();
+        let result = install_inner(tool, &move |event| {
+            let _ = sender_for_progress.send(event);
+        });
+        let _ = sender.send(InstallEvent::Done(result));
+    });
+    receiver
+}
+
+fn tail(bytes: &[u8], limit: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    let mut tail = trimmed.chars().rev().take(limit).collect::<String>();
+    tail = tail.chars().rev().collect();
+    tail
+}
+
+fn page_campaign_name(directory: &Path, depth: usize) -> Option<String> {
+    if depth == 0 || !directory.is_dir() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = page_campaign_name(&path, depth - 1) {
+                return Some(name);
+            }
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if !(name.starts_with("page_") && name.ends_with(".json")) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(included) = value.get("included").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in included {
+            if item.get("type").and_then(Value::as_str) != Some("campaign") {
+                continue;
+            }
+            if let Some(name) = item
+                .get("attributes")
+                .and_then(|attributes| attributes.get("name"))
+                .and_then(Value::as_str)
+            {
+                if !name.trim().is_empty() {
+                    return Some(name.trim().to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn slug_from_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let mut segments = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty());
+    let first = segments.next()?;
+    if matches!(first, "posts" | "m" | "user" | "api") {
+        return None;
+    }
+    Some(first.to_owned())
+}
+
+fn safe_folder_name(name: &str) -> String {
+    let mut cleaned = name
+        .chars()
+        .map(|character| {
+            if matches!(
+                character,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            ) {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    cleaned = cleaned.trim().trim_matches('.').trim().to_owned();
+    if cleaned.chars().count() > 80 {
+        cleaned = cleaned.chars().take(80).collect();
+        cleaned = cleaned.trim().to_owned();
+    }
+    if cleaned.is_empty() {
+        "Patreon Channel".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn finalize_import(
+    staging: &Path,
+    archive: &Path,
+    url: &str,
+    known_channels: &[(String, String)],
+) -> Result<PathBuf, String> {
+    let mut entries = fs::read_dir(staging)
+        .map_err(|error| format!("Could not inspect the download: {error}"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        return Err("PatreonDownloader finished but did not create any files.".to_owned());
+    }
+
+    let source = if entries.len() == 1 && entries[0].is_dir() {
+        entries.remove(0)
+    } else {
+        staging.to_path_buf()
+    };
+
+    let campaign = page_campaign_name(&source, 3)
+        .or_else(|| slug_from_url(url))
+        .unwrap_or_else(|| "Patreon Channel".to_owned());
+    let known = known_channels
+        .iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(&campaign))
+        .map(|(id, _)| id.clone());
+    let target = archive.join(known.unwrap_or_else(|| safe_folder_name(&campaign)));
+    fs::create_dir_all(&target)
+        .map_err(|error| format!("Could not create the channel folder: {error}"))?;
+
+    let move_entries = fs::read_dir(&source)
+        .map_err(|error| format!("Could not read the downloaded files: {error}"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    for path in move_entries {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let destination = target.join(name);
+        if destination.exists() {
+            if destination.is_dir() {
+                let _ = fs::remove_dir_all(&destination);
+            } else {
+                let _ = fs::remove_file(&destination);
+            }
+        }
+        if fs::rename(&path, &destination).is_err() {
+            if path.is_dir() {
+                copy_directory(&path, &destination)?;
+            } else {
+                fs::copy(&path, &destination)
+                    .map_err(|error| format!("Could not move downloaded files: {error}"))?;
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(staging);
+    Ok(target)
+}
+
+fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("Could not create {}: {error}", destination.display()))?;
+    for entry in fs::read_dir(source)
+        .map_err(|error| format!("Could not read {}: {error}", source.display()))?
+        .flatten()
+    {
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if path.is_dir() {
+            copy_directory(&path, &target)?;
+        } else {
+            fs::copy(&path, &target)
+                .map_err(|error| format!("Could not copy {}: {error}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn start_download(
+    exe: PathBuf,
+    url: String,
+    archive: PathBuf,
+    known_channels: Vec<(String, String)>,
+) -> Receiver<RunEvent> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = fs::create_dir_all(&archive);
+        let staging = tools_root().join("staging");
+        let _ = fs::remove_dir_all(&staging);
+        if let Err(error) = fs::create_dir_all(&staging) {
+            let _ = sender.send(RunEvent::Done(Err(format!(
+                "Could not create the download staging folder: {error}"
+            ))));
+            return;
+        }
+        let browser = match crate::browser::start_headless() {
+            Ok(browser) => browser,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging);
+                let _ = sender.send(RunEvent::Done(Err(error)));
+                return;
+            }
+        };
+
+        let mut command = Command::new(&exe);
+        command
+            .arg("--url")
+            .arg(&url)
+            .arg("--download-directory")
+            .arg(&staging)
+            .arg("--descriptions")
+            .arg("--embeds")
+            .arg("--campaign-images")
+            .arg("--json")
+            .arg("--remote-browser-address")
+            .arg(&browser.address);
+        if let Some(parent) = exe.parent() {
+            command.current_dir(parent);
+        }
+        windows_no_console(&mut command);
+        let result = match command.output() {
+            Ok(output) if output.status.success() => {
+                finalize_import(&staging, &archive, &url, &known_channels)
+            }
+            Ok(output) => {
+                let _ = fs::remove_dir_all(&staging);
+                let message = tail(&output.stderr, 400);
+                if message.is_empty() {
+                    Err(format!(
+                        "PatreonDownloader exited with status {}.",
+                        output.status
+                    ))
+                } else {
+                    Err(format!("PatreonDownloader failed: {message}"))
+                }
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging);
+                Err(format!("Could not start PatreonDownloader: {error}"))
+            }
+        };
+        let _ = sender.send(RunEvent::Done(result));
+    });
+    receiver
+}
+
+fn collect_streams(directory: &Path, since: SystemTime, output: &mut Vec<PathBuf>, depth: usize) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_streams(&path, since, output, depth - 1);
+            continue;
+        }
+        let is_playlist = path
+            .extension()
+            .map(|extension| extension.eq_ignore_ascii_case("m3u8"))
+            .unwrap_or(false);
+        if !is_playlist {
+            continue;
+        }
+        let fresh = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .map(|modified| modified >= since)
+            .unwrap_or(true);
+        if !fresh {
+            continue;
+        }
+        let stable = path.with_extension("mp4");
+        if stable.is_file() {
+            continue;
+        }
+        output.push(path);
+    }
+}
+
+fn remove_stream_files(stream: &Path) {
+    let _ = fs::remove_file(stream);
+    for extension in ["ts", "m4s", "dwnldtmp"] {
+        let sidecar = stream.with_extension(extension);
+        if sidecar.is_file() {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
+}
+
+fn run_conversion(
+    mut streams: Vec<PathBuf>,
+    ffmpeg: PathBuf,
+    delete_sources: bool,
+    sender: Sender<ConvertEvent>,
+) {
+    streams.sort();
+    let total = streams.len();
+    if total == 0 {
+        let _ = sender.send(ConvertEvent::Done(Ok(0)));
+        return;
+    }
+
+    let mut converted = 0_usize;
+    let mut failures = Vec::new();
+    for (index, stream) in streams.iter().enumerate() {
+        let name = stream
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let _ = sender.send(ConvertEvent::Progress(
+            index as f32 / total as f32,
+            format!("Converting {name}..."),
+        ));
+        let output = stream.with_extension("mp4");
+        let mut command = Command::new(&ffmpeg);
+        command
+            .arg("-y")
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-protocol_whitelist")
+            .arg("file,http,https,tcp,tls,crypto,data")
+            .arg("-i")
+            .arg(stream)
+            .arg("-map")
+            .arg("0:v:0?")
+            .arg("-map")
+            .arg("0:a:0?")
+            .arg("-map")
+            .arg("0:s:0?")
+            .arg("-c")
+            .arg("copy")
+            .arg("-c:s")
+            .arg("mov_text")
+            .arg("-movflags")
+            .arg("+faststart")
+            .arg(&output);
+        windows_no_console(&mut command);
+        match command.output() {
+            Ok(result) if result.status.success() => {
+                let valid = output
+                    .metadata()
+                    .map(|metadata| metadata.len() > 0)
+                    .unwrap_or(false);
+                if valid {
+                    converted += 1;
+                    if delete_sources {
+                        remove_stream_files(stream);
+                    }
+                } else {
+                    failures.push(format!("{name}: output file was empty"));
+                }
+            }
+            Ok(result) => failures.push(format!("{name}: {}", tail(&result.stderr, 160))),
+            Err(error) => failures.push(format!("{name}: {error}")),
+        }
+    }
+
+    let _ = sender.send(ConvertEvent::Progress(1.0, "Finishing...".to_owned()));
+    if failures.is_empty() || converted > 0 {
+        let _ = sender.send(ConvertEvent::Done(Ok(converted)));
+    } else {
+        let _ = sender.send(ConvertEvent::Done(Err(format!(
+            "No streams could be converted. The temporary links may have expired. {}",
+            failures.first().cloned().unwrap_or_default()
+        ))));
+    }
+}
+
+pub fn start_conversion(
+    archive: PathBuf,
+    since: SystemTime,
+    ffmpeg: PathBuf,
+    delete_sources: bool,
+) -> Receiver<ConvertEvent> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut streams = Vec::new();
+        collect_streams(&archive, since, &mut streams, 4);
+        run_conversion(streams, ffmpeg, delete_sources, sender);
+    });
+    receiver
+}
+
+pub fn start_channel_conversion(channel: PathBuf, ffmpeg: PathBuf) -> Receiver<ConvertEvent> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut streams = Vec::new();
+        collect_streams(&channel, SystemTime::UNIX_EPOCH, &mut streams, 2);
+        run_conversion(streams, ffmpeg, true, sender);
+    });
+    receiver
+}
+
+const PLACEHOLDER_HEADER: &str = "#EXTM3U\n# Seshat Archive archived stream placeholder\n";
+
+fn is_placeholder(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|text| text.starts_with("#EXTM3U\n# Seshat Archive archived stream placeholder"))
+        .unwrap_or(false)
+}
+
+pub fn cleanup_placeholders(archive: &Path) {
+    let Ok(channels) = fs::read_dir(archive) else {
+        return;
+    };
+    for channel in channels.flatten() {
+        let channel_path = channel.path();
+        if !channel_path.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&channel_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_playlist = path
+                .extension()
+                .map(|extension| extension.eq_ignore_ascii_case("m3u8"))
+                .unwrap_or(false);
+            if is_playlist && is_placeholder(&path) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn create_placeholders(channel: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(channel) else {
+        return Vec::new();
+    };
+    let mut created = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_mp4 = path
+            .extension()
+            .map(|extension| extension.eq_ignore_ascii_case("mp4"))
+            .unwrap_or(false);
+        if !is_mp4 {
+            continue;
+        }
+        let placeholder = path.with_extension("m3u8");
+        if placeholder.exists() {
+            if is_placeholder(&placeholder) {
+                created.push(placeholder);
+            }
+            continue;
+        }
+        if fs::write(&placeholder, PLACEHOLDER_HEADER).is_ok() {
+            created.push(placeholder);
+        }
+    }
+    created
+}
+
+fn remove_placeholders(placeholders: Vec<PathBuf>) {
+    for path in placeholders {
+        if is_placeholder(&path) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn run_channel_downloader(
+    exe: &Path,
+    url: &str,
+    channel: &Path,
+    browser_address: &str,
+    sender: &Sender<UpdateEvent>,
+) -> Result<(), String> {
+    let _ = sender.send(UpdateEvent::Status("Contacting Patreon...".to_owned()));
+    let mut command = Command::new(exe);
+    command
+        .arg("--url")
+        .arg(url)
+        .arg("--download-directory")
+        .arg(channel)
+        .arg("--descriptions")
+        .arg("--embeds")
+        .arg("--campaign-images")
+        .arg("--json")
+        .arg("--file-exists-action")
+        .arg("KeepExisting")
+        .arg("--remote-browser-address")
+        .arg(browser_address);
+    if let Some(parent) = exe.parent() {
+        command.current_dir(parent);
+    }
+    windows_no_console(&mut command);
+    match command.output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let message = tail(&output.stderr, 400);
+            if message.is_empty() {
+                Err(format!(
+                    "PatreonDownloader exited with status {}.",
+                    output.status
+                ))
+            } else {
+                Err(format!("PatreonDownloader failed: {message}"))
+            }
+        }
+        Err(error) => Err(format!("Could not start PatreonDownloader: {error}")),
+    }
+}
+
+pub fn start_channel_update(
+    exe: PathBuf,
+    url: String,
+    channel: PathBuf,
+    ffmpeg: Option<PathBuf>,
+    convert: bool,
+) -> Receiver<UpdateEvent> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = fs::create_dir_all(&channel);
+        let _ = sender.send(UpdateEvent::Status(
+            "Opening background browser...".to_owned(),
+        ));
+        let browser = match crate::browser::start_headless() {
+            Ok(browser) => browser,
+            Err(error) => {
+                let _ = sender.send(UpdateEvent::Done(Err(error)));
+                return;
+            }
+        };
+        let placeholders = create_placeholders(&channel);
+        let result = run_channel_downloader(&exe, &url, &channel, &browser.address, &sender);
+        remove_placeholders(placeholders);
+        drop(browser);
+
+        match result {
+            Ok(()) => {
+                if !convert {
+                    let _ = sender.send(UpdateEvent::Done(Ok(0)));
+                    return;
+                }
+                let Some(ffmpeg) = ffmpeg else {
+                    let _ = sender.send(UpdateEvent::Done(Err(
+                        "Update downloaded, but FFmpeg is not installed for archival.".to_owned(),
+                    )));
+                    return;
+                };
+                let conversion = start_channel_conversion(channel.clone(), ffmpeg);
+                loop {
+                    match conversion.recv() {
+                        Ok(ConvertEvent::Progress(_, message)) => {
+                            let _ = sender.send(UpdateEvent::Status(message));
+                        }
+                        Ok(ConvertEvent::Done(Ok(count))) => {
+                            let _ = sender.send(UpdateEvent::Done(Ok(count)));
+                            break;
+                        }
+                        Ok(ConvertEvent::Done(Err(error))) => {
+                            let _ = sender.send(UpdateEvent::Done(Err(error)));
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = sender.send(UpdateEvent::Done(Err(
+                                "The archival conversion stopped unexpectedly.".to_owned(),
+                            )));
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = sender.send(UpdateEvent::Done(Err(error)));
+            }
+        }
+    });
+    receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholders_protect_converted_streams_and_real_playlists() {
+        let dir =
+            std::env::temp_dir().join(format!("seshat-placeholder-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("archived.mp4"), b"mp4").unwrap();
+        fs::write(dir.join("existing.m3u8"), b"#EXTM3U\nreal").unwrap();
+        let first = create_placeholders(&dir);
+        assert!(dir.join("archived.m3u8").is_file());
+        assert!(!dir.join("existing.mp4").is_file());
+        assert_eq!(first.len(), 1);
+
+        fs::write(
+            dir.join("archived.m3u8"),
+            b"#EXTM3U\n# real remote playlist",
+        )
+        .unwrap();
+        remove_placeholders(first);
+        assert!(dir.join("archived.m3u8").is_file());
+
+        fs::write(dir.join("second.mp4"), b"mp4").unwrap();
+        let second = create_placeholders(&dir);
+        assert!(dir.join("second.m3u8").is_file());
+        remove_placeholders(second);
+        assert!(!dir.join("second.m3u8").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

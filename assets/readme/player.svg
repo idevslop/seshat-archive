@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
+  <title id="title">In-app playback</title>
+  <desc id="desc">A playback stage with hover controls, seek preview, volume, captions and fullscreen.</desc>
+  <rect width="1200" height="360" rx="16" fill="#0b0b0b" stroke="#242424"/>
+  <text x="48" y="60" fill="#f2f2f2" font-family="Segoe UI, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="22" font-weight="600" letter-spacing="6">IN-APP PLAYBACK</text>
+  <text x="48" y="86" fill="#8a8a8a" font-family="Segoe UI, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13">libmpv renders inside the window; external players remain a fallback.</text>
+  <text x="1152" y="60" fill="#5c5c5c" font-family="Cascadia Mono, SFMono-Regular, Consolas, monospace" font-size="10" text-anchor="end" letter-spacing="2">LIBMPV / OPTIONAL</text>
+  <path d="M48 106H1152" stroke="#242424"/>
+
+  <rect x="48" y="128" width="1104" height="180" rx="8" fill="#0d0d0d" stroke="#2c2c2c"/>
+  <g opacity="0.12"><rect x="595.5" y="182.5" width="9" height="9" fill="#ffffff"/><rect x="595.5" y="191.5" width="9" height="9" fill="#ffffff"/><rect x="586.5" y="191.5" width="9" height="9" fill="#ffffff"/><rect x="604.5" y="191.5" width="9" height="9" fill="#ffffff"/><rect x="577.5" y="191.5" width="9" height="9" fill="#ffffff"/><rect x="613.5" y="191.5" width="9" height="9" fill="#ffffff"/><rect x="577.5" y="200.5" width="9" height="9" fill="#ffffff"/><rect x="586.5" y="200.5" width="9" height="9" fill="#ffffff"/><rect x="595.5" y="200.5" width="9" height="9" fill="#ffffff"/><rect x="604.5" y="200.5" width="9" height="9" fill="#ffffff"/><rect x="613.5" y="200.5" width="9" height="9" fill="#ffffff"/><rect x="577.5" y="209.5" width="9" height="9" fill="#ffffff"/><rect x="586.5" y="209.5" width="9" height="9" fill="#ffffff"/><rect x="595.5" y="209.5" width="9" height="9" fill="#ffffff"/><rect x="604.5" y="209.5" width="9" height="9" fill="#ffffff"/><rect x="613.5" y="209.5" width="9" height="9" fill="#ffffff"/><rect x="586.5" y="218.5" width="9" height="9" fill="#ffffff"/><rect x="595.5" y="218.5" width="9" height="9" fill="#ffffff"/><rect x="604.5" y="218.5" width="9" height="9" fill="#ffffff"/><rect x="595.5" y="227.5" width="9" height="9" fill="#ffffff"/></g>
+  <circle cx="600" cy="205" r="34" fill="#f2f2f2"/>
+  <path d="M591 190l28 15-28 15z" fill="#0b0b0b"/>
+
+  <rect x="76" y="278" width="1048" height="4" rx="2" fill="#2e2e2e"/>
+  <rect x="76" y="278" width="360" height="4" rx="2" fill="#d8d8d8"/>
+  <circle cx="436" cy="280" r="7" fill="#f2f2f2"/>
+  <text x="76" y="296" fill="#6f6f6f" font-family="Cascadia Mono, SFMono-Regular, Consolas, monospace" font-size="9">00:00</text>
+  <text x="1124" y="296" fill="#6f6f6f" font-family="Cascadia Mono, SFMono-Regular, Consolas, monospace" font-size="9" text-anchor="end">20:40</text>
+  <text x="560" y="296" fill="#4f4f4f" font-family="Cascadia Mono, SFMono-Regular, Consolas, monospace" font-size="9" text-anchor="middle" letter-spacing="1.5">SEEK PREVIEW</text>
+
+  <text x="48" y="338" fill="#4f4f4f" font-family="Cascadia Mono, SFMono-Regular, Consolas, monospace" font-size="9" letter-spacing="1.5">HOVER CONTROLS · PLAY / PAUSE · VOLUME · CAPTIONS · FULLSCREEN</text>
+</svg>

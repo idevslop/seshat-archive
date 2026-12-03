@@ -1,8 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Instant;
 
 use image::imageops::FilterType;
 use serde_json::Value;
@@ -20,10 +23,6 @@ fn get_str(value: &Value, key: &str) -> String {
         .to_owned()
 }
 
-fn get_u64(value: &Value, key: &str) -> u64 {
-    value.get(key).and_then(Value::as_u64).unwrap_or(0)
-}
-
 fn get_f64(value: &Value, key: &str) -> f64 {
     value.get(key).and_then(Value::as_f64).unwrap_or(0.0)
 }
@@ -34,6 +33,72 @@ fn is_image(name: &str) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+struct ChannelScan {
+    pages: Vec<PathBuf>,
+    images: Vec<String>,
+    names_lower: HashSet<String>,
+    description_names_lower: HashSet<String>,
+    stream_count: usize,
+    archived_count: usize,
+}
+
+fn scan_channel(channel_path: &Path) -> ChannelScan {
+    let mut pages = Vec::new();
+    let mut images = Vec::new();
+    let mut names_lower = HashSet::new();
+    let mut description_names_lower = HashSet::new();
+    let mut archived_count = 0usize;
+
+    if let Ok(entries) = fs::read_dir(channel_path) {
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_lowercase();
+            if is_image(&name) {
+                images.push(name.clone());
+            }
+            if lower.ends_with(".mp4") {
+                archived_count += 1;
+            }
+            if lower.starts_with("page_") && lower.ends_with(".json") {
+                pages.push(entry.path());
+            }
+            if lower.ends_with("_description.json") {
+                description_names_lower.insert(lower.clone());
+            }
+            names_lower.insert(lower);
+        }
+    }
+
+    let mut stream_count = 0usize;
+    for name in &names_lower {
+        if name.ends_with(".m3u8") {
+            let mut mp4 = String::with_capacity(name.len());
+            mp4.push_str(&name[..name.len() - 5]);
+            mp4.push_str(".mp4");
+            if !names_lower.contains(&mp4) {
+                stream_count += 1;
+            }
+        }
+    }
+
+    images.sort();
+    pages.sort();
+    ChannelScan {
+        pages,
+        images,
+        names_lower,
+        description_names_lower,
+        stream_count,
+        archived_count,
+    }
 }
 
 pub fn discover_channels(data_dir: &Path) -> Vec<PathBuf> {
@@ -71,21 +136,19 @@ pub fn discover_channels(data_dir: &Path) -> Vec<PathBuf> {
     channels
 }
 
-fn channel_art(channel_path: &Path, prefixes: &[&str], contains: &[&str]) -> Option<PathBuf> {
-    let mut names: Vec<String> = fs::read_dir(channel_path)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().to_string())
-        .filter(|name| is_image(name))
-        .collect();
-    names.sort();
-    for name in &names {
+fn channel_art(
+    channel_path: &Path,
+    images: &[String],
+    prefixes: &[&str],
+    contains: &[&str],
+) -> Option<PathBuf> {
+    for name in images {
         let lower = name.to_lowercase();
         if prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
             return Some(channel_path.join(name));
         }
     }
-    for name in &names {
+    for name in images {
         let lower = name.to_lowercase();
         if contains.iter().any(|token| lower.contains(token)) {
             return Some(channel_path.join(name));
@@ -94,23 +157,19 @@ fn channel_art(channel_path: &Path, prefixes: &[&str], contains: &[&str]) -> Opt
     None
 }
 
-fn local_image_index(channel_path: &Path) -> HashMap<String, Vec<String>> {
+fn local_image_index(images: &[String]) -> HashMap<String, Vec<String>> {
     let mut index: HashMap<String, Vec<String>> = HashMap::new();
-    let Ok(entries) = fs::read_dir(channel_path) else {
-        return index;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !is_image(&name) {
-            continue;
-        }
+    for name in images {
         let Some((prefix, _)) = name.split_once('_') else {
             continue;
         };
         if prefix.is_empty() || !prefix.chars().all(|char| char.is_ascii_digit()) {
             continue;
         }
-        index.entry(prefix.to_owned()).or_default().push(name);
+        index
+            .entry(prefix.to_owned())
+            .or_default()
+            .push(name.clone());
     }
     for names in index.values_mut() {
         names.sort_by_key(|name| {
@@ -156,19 +215,65 @@ fn doc_to_text(doc: &Value) -> String {
     paragraphs.join("\n\n")
 }
 
-fn read_description(channel_path: &Path, post_id: &str, attrs: &Value) -> String {
-    let path = channel_path.join(format!("{post_id}_description.json"));
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
-            return doc_to_text(&doc);
-        }
-    }
+fn description_from_attrs(attrs: &Value) -> String {
     if let Some(raw) = attrs.get("content_json_string").and_then(Value::as_str) {
         if let Ok(doc) = serde_json::from_str::<Value>(raw) {
             return doc_to_text(&doc);
         }
     }
     String::new()
+}
+
+fn load_descriptions<'a>(
+    channel_path: &Path,
+    description_names_lower: &HashSet<String>,
+    post_ids: impl Iterator<Item = &'a String>,
+) -> HashMap<String, String> {
+    let files = post_ids
+        .filter_map(|post_id| {
+            let file_name = format!("{post_id}_description.json");
+            description_names_lower
+                .contains(&file_name.to_lowercase())
+                .then(|| (post_id.clone(), channel_path.join(file_name)))
+        })
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return HashMap::new();
+    }
+    let workers = files
+        .len()
+        .min(
+            thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(2)
+                .min(4),
+        )
+        .max(1);
+    let chunk = files.len().div_ceil(workers).max(1);
+    let descriptions = Mutex::new(HashMap::with_capacity(files.len()));
+    let descriptions_ref = &descriptions;
+    thread::scope(|scope| {
+        for slice in files.chunks(chunk) {
+            scope.spawn(move || {
+                for (post_id, path) in slice {
+                    let Ok(raw) = fs::read_to_string(path) else {
+                        continue;
+                    };
+                    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    let text = doc_to_text(&doc);
+                    let mut guard = descriptions_ref
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    guard.insert(post_id.clone(), text);
+                }
+            });
+        }
+    });
+    descriptions
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 fn cache_is_current(source: &Path, destination: &Path) -> bool {
@@ -178,7 +283,7 @@ fn cache_is_current(source: &Path, destination: &Path) -> bool {
     let Ok(destination_meta) = fs::metadata(destination) else {
         return false;
     };
-    destination_meta.modified().ok() >= source_meta.modified().ok()
+    destination_meta.len() > 0 && destination_meta.modified().ok() >= source_meta.modified().ok()
 }
 
 fn cached_image_ok(path: &Path) -> bool {
@@ -203,8 +308,132 @@ fn ensure_image_cache(source: &Path, destination: &Path, width: u32, height: u32
             return false;
         }
     }
-    let resized = image.resize_to_fill(width, height, FilterType::Lanczos3);
-    resized.save(destination).is_ok()
+
+    let source_ratio = image.width() as f32 / image.height().max(1) as f32;
+    let target_ratio = width as f32 / height.max(1) as f32;
+    if (source_ratio - target_ratio).abs() <= 0.02 {
+        let resized = image
+            .resize_to_fill(width, height, FilterType::Lanczos3)
+            .to_rgba8();
+        return save_jpeg_atomically(&resized, destination);
+    }
+
+    // Preserve the original image and fill the sides with a blurred version of
+    // its own colors, so portrait or unusually shaped artwork is not cropped.
+    // Blur a small proxy first so first-run cache generation stays fast.
+    let proxy_width = (width / 4).max(8);
+    let proxy_height = (height / 4).max(8);
+    let proxy = image.resize_to_fill(proxy_width, proxy_height, FilterType::Triangle);
+    let blurred = image::imageops::blur(&proxy, 5.0);
+    let mut canvas = image::imageops::resize(&blurred, width, height, FilterType::Triangle);
+    let scale = (width as f32 / image.width().max(1) as f32)
+        .min(height as f32 / image.height().max(1) as f32);
+    let foreground_width = (image.width() as f32 * scale).round().max(1.0) as u32;
+    let foreground_height = (image.height() as f32 * scale).round().max(1.0) as u32;
+    let foreground = image.resize_exact(foreground_width, foreground_height, FilterType::Lanczos3);
+    let x = ((width.saturating_sub(foreground_width)) / 2) as i64;
+    let y = ((height.saturating_sub(foreground_height)) / 2) as i64;
+    image::imageops::overlay(&mut canvas, &foreground, x, y);
+    save_jpeg_atomically(&canvas, destination)
+}
+
+fn ensure_blur_cache(source: &Path, destination: &Path, width: u32, height: u32) -> bool {
+    if cache_is_current(source, destination) {
+        return true;
+    }
+    let Ok(reader) = image::ImageReader::open(source) else {
+        return false;
+    };
+    let Ok(reader) = reader.with_guessed_format() else {
+        return false;
+    };
+    let Ok(image) = reader.decode() else {
+        return false;
+    };
+    if let Some(parent) = destination.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let base = image.resize_to_fill(width, height, FilterType::Triangle);
+    let blurred = image::imageops::blur(&base, 6.0);
+    save_jpeg_atomically(&blurred, destination)
+}
+
+fn save_jpeg_atomically(image: &image::RgbaImage, destination: &Path) -> bool {
+    let Some(file_name) = destination.file_name() else {
+        return false;
+    };
+    let temporary = destination.with_file_name(format!("{}.tmp.jpg", file_name.to_string_lossy()));
+    let rgb = image::DynamicImage::ImageRgba8(image.clone()).to_rgb8();
+    if rgb.save(&temporary).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    let valid = fs::metadata(&temporary)
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false);
+    if !valid {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    fs::rename(&temporary, destination).is_ok()
+}
+
+fn needs_card_thumbnail(source: &Path) -> bool {
+    let Ok((width, height)) = image::image_dimensions(source) else {
+        return false;
+    };
+    let ratio = width as f32 / height.max(1) as f32;
+    (ratio - 16.0 / 9.0).abs() > 0.02
+}
+
+fn generate_card_thumbs(jobs: &[(String, PathBuf, PathBuf)]) {
+    if jobs.is_empty() {
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(4)
+        .min(8);
+    let chunk = jobs.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for slice in jobs.chunks(chunk) {
+            scope.spawn(move || {
+                for (_, source, destination) in slice {
+                    if !cache_is_current(source, destination) {
+                        let _ = ensure_image_cache(source, destination, 640, 360);
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn ensure_display_image(source: &Path, destination: &Path) -> bool {
+    if cache_is_current(source, destination) {
+        return true;
+    }
+    let Ok(reader) = image::ImageReader::open(source) else {
+        return false;
+    };
+    let Ok(reader) = reader.with_guessed_format() else {
+        return false;
+    };
+    let Ok(image) = reader.decode() else {
+        return false;
+    };
+    if let Some(parent) = destination.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let display = if image.width() > 1600 || image.height() > 1600 {
+        image.resize(1600, 1600, FilterType::Lanczos3)
+    } else {
+        image
+    };
+    display.save(destination).is_ok()
 }
 
 fn source_or_remote(local: Option<&Path>, remote: &str) -> Option<ImageSource> {
@@ -261,36 +490,41 @@ fn spawn_mirror(jobs: Vec<MirrorJob>) {
             let temporary = job.destination.with_extension("jpg.tmp");
             if fs::write(&temporary, &bytes).is_ok() {
                 let _ = fs::rename(&temporary, &job.destination);
+                if let Some(id) = job
+                    .destination
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.strip_prefix("remote_"))
+                {
+                    if needs_card_thumbnail(&job.destination) {
+                        let thumb = job.destination.with_file_name(format!("thumb_v3_{id}.jpg"));
+                        let _ = ensure_image_cache(&job.destination, &thumb, 640, 360);
+                    }
+                }
             }
         }
     });
 }
 
-fn build_channel(
-    channel_path: &Path,
-    cache_dir: &Path,
-    mirror_jobs: &mut Vec<MirrorJob>,
-) -> Option<(Channel, Vec<Post>)> {
+struct ChannelBuild {
+    channel: Channel,
+    posts: Vec<Post>,
+    mirror_jobs: Vec<MirrorJob>,
+}
+
+fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> {
     let channel_id = channel_path.file_name()?.to_string_lossy().to_string();
-    let pages = fs::read_dir(channel_path)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .map(|name| {
-                    let name = name.to_string_lossy().to_lowercase();
-                    name.starts_with("page_") && name.ends_with(".json")
-                })
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
+    let scan = scan_channel(channel_path);
+    if scan.pages.is_empty() {
+        return None;
+    }
+    let mut mirror_jobs = Vec::new();
 
     let mut raw_posts: HashMap<String, Value> = HashMap::new();
     let mut included: HashMap<(String, String), Value> = HashMap::new();
-    let pages_count = pages.len();
-    for page_path in pages {
-        let Ok(raw) = fs::read_to_string(&page_path) else {
+    let pages_count = scan.pages.len();
+    for page_path in &scan.pages {
+        let Ok(raw) = fs::read_to_string(page_path) else {
             continue;
         };
         let Ok(page) = serde_json::from_str::<Value>(&raw) else {
@@ -354,12 +588,26 @@ fn build_channel(
         format!("@{tail}")
     };
 
-    let avatar_path = channel_art(channel_path, &["0_avatar"], &["avatar"]);
-    let banner_path = channel_art(channel_path, &["0_cover", "0_banner"], &["banner", "cover"]);
+    let stream_count = scan.stream_count;
+    let archived_count = scan.archived_count;
+    let avatar_path = channel_art(channel_path, &scan.images, &["0_avatar"], &["avatar"]);
+    let banner_path = channel_art(
+        channel_path,
+        &scan.images,
+        &["0_cover", "0_banner"],
+        &["banner", "cover"],
+    );
     let avatar = source_or_remote(avatar_path.as_deref(), &remote_avatar);
+    let banner_size = banner_path
+        .as_ref()
+        .and_then(|path| image::image_dimensions(path).ok());
+    let banner_fill = banner_path.as_ref().and_then(|path| {
+        let destination = cache_dir.join(format!("banner_blur_{channel_id}.jpg"));
+        ensure_blur_cache(path, &destination, 160, 48).then(|| ImageSource::Local(destination))
+    });
     let banner = banner_path.map(ImageSource::Local);
 
-    let images = local_image_index(channel_path);
+    let images = local_image_index(&scan.images);
     let patron_count = raw_posts
         .values()
         .filter_map(|post| {
@@ -369,7 +617,13 @@ fn build_channel(
         })
         .max()
         .unwrap_or(0);
+    let mut descriptions = load_descriptions(
+        channel_path,
+        &scan.description_names_lower,
+        raw_posts.keys(),
+    );
     let mut posts = Vec::new();
+    let mut thumb_jobs: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     for (post_id, raw_post) in raw_posts {
         let attrs = raw_post.get("attributes").unwrap_or(&Value::Null);
         let post_file = attrs.get("post_file").unwrap_or(&Value::Null);
@@ -380,9 +634,15 @@ fn build_channel(
         let post_file_url = get_str(post_file, "url");
         let is_video = duration > 0.0 && post_file_url.ends_with(".m3u8");
         let video_name = format!("{post_id}_post_video.m3u8");
-        let video_candidate = channel_path.join(&video_name);
-        let video_path = if is_video && video_candidate.is_file() {
-            Some(video_candidate)
+        let archived_name = format!("{post_id}_post_video.mp4");
+        let video_path = if is_video {
+            if scan.names_lower.contains(&archived_name) {
+                Some(channel_path.join(archived_name))
+            } else if scan.names_lower.contains(&video_name) {
+                Some(channel_path.join(video_name))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -426,15 +686,19 @@ fn build_channel(
         } else {
             false
         };
-        let thumb = if let Some(path) = &local_image_path {
-            let thumb_cache = cache_dir.join(format!("thumb_{post_id}.jpg"));
-            if ensure_image_cache(path, &thumb_cache, 640, 360) {
+        let local_thumb_source = local_image_path
+            .clone()
+            .or_else(|| cached_remote_ok.then(|| cached_remote.clone()));
+        let thumb = if let Some(source) = &local_thumb_source {
+            let thumb_cache = cache_dir.join(format!("thumb_v3_{post_id}.jpg"));
+            if cache_is_current(source, &thumb_cache) {
                 Some(ImageSource::Local(thumb_cache))
             } else {
-                Some(ImageSource::Local(path.clone()))
+                if needs_card_thumbnail(source) {
+                    thumb_jobs.push((post_id.clone(), source.clone(), thumb_cache.clone()));
+                }
+                Some(ImageSource::Local(source.clone()))
             }
-        } else if cached_remote_ok {
-            Some(ImageSource::Local(cached_remote.clone()))
         } else {
             if !thumb_url.is_empty() {
                 mirror_jobs.push(MirrorJob {
@@ -445,21 +709,19 @@ fn build_channel(
             source_or_remote(None, &thumb_url)
         };
 
-        let poster = if let Some(path) = &local_image_path {
-            let poster_cache = cache_dir.join(format!("poster_{post_id}.jpg"));
-            if ensure_image_cache(path, &poster_cache, 1280, 720) {
-                Some(ImageSource::Local(poster_cache))
-            } else {
-                Some(ImageSource::Local(path.clone()))
-            }
-        } else if cached_remote_ok {
-            Some(ImageSource::Local(cached_remote))
+        let poster = if local_thumb_source.is_some() {
+            thumb.clone()
         } else {
             source_or_remote(None, &thumb_url)
         };
 
-        let image = if let Some(path) = local_image_path {
-            Some(ImageSource::Local(path))
+        let image = if let Some(path) = &local_image_path {
+            let display_cache = cache_dir.join(format!("display_{post_id}.jpg"));
+            if ensure_display_image(path, &display_cache) {
+                Some(ImageSource::Local(display_cache))
+            } else {
+                Some(ImageSource::Local(path.clone()))
+            }
         } else if !large_url.is_empty() {
             Some(ImageSource::Remote(large_url))
         } else {
@@ -474,7 +736,9 @@ fn build_channel(
                 title
             }
         };
-        let description = read_description(channel_path, &post_id, attrs);
+        let description = descriptions
+            .remove(&post_id)
+            .unwrap_or_else(|| description_from_attrs(attrs));
         let episode_number = attrs
             .get("post_metadata")
             .and_then(|metadata| metadata.get("episode_number"))
@@ -483,8 +747,16 @@ fn build_channel(
             .map(|number| format!("EP {number}"))
             .unwrap_or_default();
         let published_at = get_str(attrs, "published_at");
-        let comment_count = get_u64(attrs, "comment_count");
-        let is_premium = title.to_lowercase().contains("[premium]");
+        let width = post_file
+            .get("width")
+            .and_then(Value::as_u64)
+            .or_else(|| image_attrs.get("width").and_then(Value::as_u64))
+            .unwrap_or(0) as u32;
+        let height = post_file
+            .get("height")
+            .and_then(Value::as_u64)
+            .or_else(|| image_attrs.get("height").and_then(Value::as_u64))
+            .unwrap_or(0) as u32;
         let patreon_url = get_str(attrs, "url");
         let search_text = format!(
             "{} {} {} {} {}",
@@ -501,18 +773,29 @@ fn build_channel(
             title,
             kind,
             published_at,
-            comment_count,
             duration,
             episode_label,
+            width,
+            height,
             thumb,
             poster,
             image,
             video_path,
             description,
-            is_premium,
             search_text,
             patreon_url,
         });
+    }
+
+    generate_card_thumbs(&thumb_jobs);
+    for post in &mut posts {
+        if let Some((_, _, destination)) = thumb_jobs.iter().find(|(id, _, _)| id == &post.id) {
+            if destination.is_file() {
+                let thumb = Some(ImageSource::Local(destination.clone()));
+                post.thumb = thumb.clone();
+                post.poster = thumb;
+            }
+        }
     }
 
     posts.sort_by(|a, b| b.published_at.cmp(&a.published_at));
@@ -522,23 +805,43 @@ fn build_channel(
         .map(|post| post.published_at.clone())
         .unwrap_or_default();
 
+    let patreon_url = if channel_url.trim().is_empty() {
+        let slug = handle.trim_start_matches('@').to_owned();
+        if slug.is_empty() || slug.starts_with("user") {
+            String::new()
+        } else {
+            format!("https://www.patreon.com/{slug}")
+        }
+    } else {
+        channel_url
+    };
     let channel = Channel {
         id: channel_id,
         name: channel_name,
         handle,
+        patreon_url,
         avatar,
         banner,
+        banner_fill,
+        banner_size,
         patron_count,
         post_count: posts.len(),
         video_count: posts.iter().filter(|post| post.has_video()).count(),
+        stream_count,
+        archived_count,
         latest_at,
         tagline: "Every premium episode and post, archived.".to_owned(),
     };
 
-    Some((channel, posts))
+    Some(ChannelBuild {
+        channel,
+        posts,
+        mirror_jobs,
+    })
 }
 
 pub fn load_catalog(data_dir: &Path, cache_dir: &Path) -> Result<Catalog, String> {
+    let started = Instant::now();
     if !data_dir.is_dir() {
         return Err(format!(
             "Data folder not found: {}\nSet PATREON_DIR to the folder that contains your channel exports.",
@@ -562,12 +865,50 @@ pub fn load_catalog(data_dir: &Path, cache_dir: &Path) -> Result<Catalog, String
         ));
     }
 
+    let mut builds: Vec<Option<ChannelBuild>> = (0..channel_paths.len()).map(|_| None).collect();
+    let workers = channel_paths
+        .len()
+        .min(
+            thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(2)
+                .min(4),
+        )
+        .max(1);
+    if workers == 1 {
+        for (index, channel_path) in channel_paths.iter().enumerate() {
+            builds[index] = build_channel(channel_path, cache_dir);
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let builds = Mutex::new(&mut builds);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= channel_paths.len() {
+                            break;
+                        }
+                        let built = build_channel(&channel_paths[index], cache_dir);
+                        let mut builds = builds.lock().unwrap_or_else(|error| error.into_inner());
+                        builds[index] = built;
+                    }
+                });
+            }
+        });
+    }
+
     let mut channels = Vec::new();
     let mut posts = Vec::new();
     let mut mirror_jobs = Vec::new();
-    for channel_path in channel_paths {
-        let built = build_channel(&channel_path, cache_dir, &mut mirror_jobs);
-        if let Some((channel, mut channel_posts)) = built {
+    for (index, built) in builds.into_iter().enumerate() {
+        if let Some(ChannelBuild {
+            channel,
+            posts: mut channel_posts,
+            mirror_jobs: mut channel_jobs,
+        }) = built
+        {
             eprintln!(
                 "[seshat] channel {}: {} posts",
                 channel.name,
@@ -575,8 +916,12 @@ pub fn load_catalog(data_dir: &Path, cache_dir: &Path) -> Result<Catalog, String
             );
             channels.push(channel);
             posts.append(&mut channel_posts);
+            mirror_jobs.append(&mut channel_jobs);
         } else {
-            eprintln!("[seshat] skipped channel {}", channel_path.display());
+            eprintln!(
+                "[seshat] skipped channel {}",
+                channel_paths[index].display()
+            );
         }
     }
     posts.sort_by(|a, b| b.published_at.cmp(&a.published_at));
@@ -587,6 +932,12 @@ pub fn load_catalog(data_dir: &Path, cache_dir: &Path) -> Result<Catalog, String
     });
 
     spawn_mirror(mirror_jobs);
+    eprintln!(
+        "[seshat] catalog loaded in {:.2}s: {} channels, {} posts",
+        started.elapsed().as_secs_f64(),
+        channels.len(),
+        posts.len()
+    );
 
     Ok(Catalog { channels, posts })
 }

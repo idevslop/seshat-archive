@@ -1,11 +1,17 @@
 #![windows_subsystem = "windows"]
 
+mod browser;
 mod catalog;
+mod downloader;
 mod model;
 mod player;
+mod video;
 
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, Margin, OpenUrl, Pos2, Rect, RichText,
@@ -15,16 +21,348 @@ use model::{Catalog, Channel, ImageSource, Post, PostKind};
 use player::PlayerKind;
 
 const ACCENT: Color32 = Color32::from_rgb(235, 235, 235);
+const ACCENT_OPTIONS: &[(&str, &str, [u8; 3])] = &[
+    ("white", "White", [235, 235, 235]),
+    ("gold", "Gold", [212, 175, 55]),
+    ("amber", "Amber", [224, 159, 62]),
+    ("copper", "Copper", [196, 112, 79]),
+    ("crimson", "Crimson", [198, 79, 96]),
+    ("emerald", "Emerald", [94, 171, 124]),
+    ("teal", "Teal", [74, 164, 161]),
+    ("nile", "Nile Blue", [91, 148, 190]),
+    ("violet", "Amethyst", [152, 124, 207]),
+    ("sand", "Sand", [205, 185, 148]),
+];
 const DARK_BG: Color32 = Color32::from_rgb(15, 15, 15);
 const DARK_SURFACE: Color32 = Color32::from_rgb(33, 33, 33);
 const DARK_SURFACE_2: Color32 = Color32::from_rgb(42, 42, 42);
+const DEFAULT_DATA_DIR: &str = r"C:\Patreon";
+
+fn accent_color(name: &str) -> Color32 {
+    ACCENT_OPTIONS
+        .iter()
+        .find(|(key, _, _)| *key == name)
+        .map(|(_, _, rgb)| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+        .unwrap_or(ACCENT)
+}
+
+fn accent_label(name: &str) -> &str {
+    ACCENT_OPTIONS
+        .iter()
+        .find(|(key, _, _)| *key == name)
+        .map(|(_, label, _)| *label)
+        .unwrap_or("White")
+}
+
+#[derive(Default)]
+struct StoredSettings {
+    data_dir: Option<PathBuf>,
+    theme: Option<String>,
+    accent: Option<String>,
+    player: Option<String>,
+    archival: Vec<String>,
+    auto_update: Vec<String>,
+    tour_completed: Option<bool>,
+}
+
+fn settings_path() -> PathBuf {
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        PathBuf::from(app_data)
+            .join("SeshatArchive")
+            .join("settings.json")
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("settings.json")
+    }
+}
+
+fn load_settings() -> StoredSettings {
+    let Ok(text) = fs::read_to_string(settings_path()) else {
+        return StoredSettings::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return StoredSettings::default();
+    };
+    StoredSettings {
+        data_dir: value
+            .get("data_dir")
+            .and_then(|value| value.as_str())
+            .filter(|path| !path.trim().is_empty())
+            .map(PathBuf::from),
+        theme: value
+            .get("theme")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+        accent: value
+            .get("accent")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+        player: value
+            .get("player")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+        archival: value
+            .get("archival_channels")
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        auto_update: value
+            .get("auto_update_channels")
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        tour_completed: value
+            .get("tour_completed")
+            .and_then(|value| value.as_bool()),
+    }
+}
+
+fn save_settings(
+    path: &PathBuf,
+    dark: bool,
+    accent: &str,
+    player: &str,
+    archival: &HashSet<String>,
+    auto_update: &HashSet<String>,
+    tour_completed: bool,
+) -> Result<(), String> {
+    let settings = settings_path();
+    if let Some(parent) = settings.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create settings folder: {error}"))?;
+    }
+    let archival = archival.iter().cloned().collect::<Vec<_>>();
+    let auto_update = auto_update.iter().cloned().collect::<Vec<_>>();
+    let body = serde_json::json!({
+        "data_dir": path.to_string_lossy(),
+        "theme": if dark { "dark" } else { "light" },
+        "accent": accent,
+        "player": player,
+        "archival_channels": archival,
+        "auto_update_channels": auto_update,
+        "tour_completed": tour_completed,
+    });
+    fs::write(
+        settings,
+        serde_json::to_vec_pretty(&body).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("Could not save settings: {error}"))
+}
+
+fn settings_header(ui: &mut Ui, tab: SettingsTab, _visuals: &egui::Visuals) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 96.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 13.0, Color32::from_rgb(22, 22, 22));
+    painter.circle_filled(
+        Pos2::new(rect.right() - 58.0, rect.top() + 2.0),
+        106.0,
+        Color32::from_white_alpha(10),
+    );
+    painter.circle_filled(
+        Pos2::new(rect.left() + 24.0, rect.bottom() + 20.0),
+        78.0,
+        Color32::from_white_alpha(6),
+    );
+    painter.rect_stroke(
+        rect,
+        13.0,
+        Stroke::new(1.0, Color32::from_white_alpha(18)),
+        StrokeKind::Inside,
+    );
+
+    let icon_center = Pos2::new(rect.left() + 48.0, rect.center().y);
+    painter.circle_filled(icon_center, 30.0, Color32::from_white_alpha(18));
+    let icon_color = Color32::from_white_alpha(230);
+    let stroke = Stroke::new(1.6, icon_color);
+    match tab {
+        SettingsTab::Library => {
+            let folder = Rect::from_center_size(icon_center, Vec2::new(24.0, 17.0));
+            painter.rect_stroke(folder, 3.0, stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(folder.left() + 4.0, folder.center().y),
+                    Pos2::new(folder.right() - 4.0, folder.center().y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(folder.left() + 4.0, folder.center().y + 5.0),
+                    Pos2::new(folder.right() - 8.0, folder.center().y + 5.0),
+                ],
+                stroke,
+            );
+        }
+        SettingsTab::Appearance => {
+            painter.circle_stroke(icon_center, 9.0, stroke);
+            for index in 0..8 {
+                let angle = index as f32 * std::f32::consts::TAU / 8.0;
+                let direction = Vec2::new(angle.cos(), angle.sin());
+                painter.line_segment(
+                    [
+                        icon_center + direction * 13.0,
+                        icon_center + direction * 16.5,
+                    ],
+                    Stroke::new(1.5, icon_color),
+                );
+            }
+        }
+        SettingsTab::Playback => {
+            painter.circle_stroke(icon_center, 13.0, stroke);
+            painter.add(Shape::convex_polygon(
+                vec![
+                    icon_center + Vec2::new(-4.0, -7.0),
+                    icon_center + Vec2::new(8.0, 0.0),
+                    icon_center + Vec2::new(-4.0, 7.0),
+                ],
+                icon_color,
+                Stroke::NONE,
+            ));
+        }
+        SettingsTab::Cache => {
+            for offset in [-7.0, 0.0, 7.0] {
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        icon_center + Vec2::new(0.0, offset),
+                        Vec2::new(24.0, 4.0),
+                    ),
+                    2.0,
+                    icon_color,
+                );
+            }
+        }
+        SettingsTab::About => {
+            painter.circle_stroke(icon_center, 13.0, stroke);
+            painter.circle_filled(icon_center + Vec2::new(0.0, -6.0), 1.3, icon_color);
+            painter.line_segment(
+                [
+                    icon_center + Vec2::new(0.0, -1.0),
+                    icon_center + Vec2::new(0.0, 7.0),
+                ],
+                stroke,
+            );
+        }
+    }
+
+    let text_x = rect.left() + 90.0;
+    painter.text(
+        Pos2::new(text_x, rect.center().y - 12.0),
+        Align2::LEFT_CENTER,
+        tab.label(),
+        FontId::proportional(22.0),
+        Color32::WHITE,
+    );
+    painter.text(
+        Pos2::new(text_x, rect.center().y + 15.0),
+        Align2::LEFT_CENTER,
+        settings_subtitle(tab),
+        FontId::proportional(11.5),
+        Color32::from_white_alpha(170),
+    );
+}
+
+fn settings_subtitle(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::Library => "Folders, channels, and the archive source",
+        SettingsTab::Appearance => "Theme, accent color, and brand presentation",
+        SettingsTab::Playback => "External player and resume behavior",
+        SettingsTab::Cache => "Artwork storage and cleanup",
+        SettingsTab::About => "Version, library statistics, and project notes",
+    }
+}
+
+fn settings_path_box(ui: &mut Ui, visuals: &egui::Visuals, path: &str) {
+    Frame::NONE
+        .fill(visuals.widgets.inactive.bg_fill)
+        .corner_radius(9.0)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(path).monospace().size(12.5)).wrap());
+        });
+}
+
+fn player_preference_label(preference: &str) -> &str {
+    match preference {
+        "embedded" => "In-app player",
+        "mpv" => "mpv",
+        "ffplay" => "ffplay",
+        "vlc" => "VLC",
+        _ => "Auto detect",
+    }
+}
+
+fn open_folder(path: &Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+fn directory_size(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                directory_size(&path)
+            } else {
+                entry.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+            }
+        })
+        .sum()
+}
+
+fn clear_cached_images(cache_dir: &Path) -> Result<(), String> {
+    let entries =
+        fs::read_dir(cache_dir).map_err(|error| format!("Could not read cache folder: {error}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if ["thumb_", "poster_", "remote_", "display_", "banner_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            fs::remove_file(&path)
+                .map_err(|error| format!("Could not remove {}: {error}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn clear_resume_history(cache_dir: &Path) -> Result<(), String> {
+    let watch_later = cache_dir.join("watch-later");
+    if watch_later.exists() {
+        fs::remove_dir_all(&watch_later)
+            .map_err(|error| format!("Could not clear resume history: {error}"))?;
+    }
+    fs::create_dir_all(&watch_later)
+        .map_err(|error| format!("Could not recreate watch-later folder: {error}"))?;
+    Ok(())
+}
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
             .with_min_inner_size([1060.0, 680.0])
-            .with_maximized(true)
+            .with_maximized(false)
+            .with_decorations(false)
             .with_title("Seshat Archive"),
         ..Default::default()
     };
@@ -43,41 +381,43 @@ enum View {
     Watch(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Category {
+    label: String,
+    needle: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Filter {
     All,
     Videos,
-    Premium,
     Images,
     Text,
+    Category(Category),
 }
 
 impl Filter {
-    const ALL: [Self; 5] = [
-        Self::All,
-        Self::Videos,
-        Self::Premium,
-        Self::Images,
-        Self::Text,
-    ];
+    fn fixed() -> [Self; 4] {
+        [Self::All, Self::Videos, Self::Images, Self::Text]
+    }
 
-    fn label(self) -> &'static str {
+    fn label(&self) -> &str {
         match self {
             Self::All => "All",
             Self::Videos => "Videos",
-            Self::Premium => "Premium",
             Self::Images => "Images",
             Self::Text => "Text posts",
+            Self::Category(category) => &category.label,
         }
     }
 
-    fn matches(self, post: &Post) -> bool {
+    fn matches(&self, post: &Post) -> bool {
         match self {
             Self::All => true,
             Self::Videos => post.has_video(),
-            Self::Premium => post.is_premium,
             Self::Images => post.kind == PostKind::Image,
             Self::Text => post.kind == PostKind::Text,
+            Self::Category(category) => post.search_text.contains(&category.needle),
         }
     }
 }
@@ -101,6 +441,172 @@ impl Sort {
     }
 }
 
+const CATEGORY_STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "into", "about", "over", "under", "this", "that", "these",
+    "those", "your", "you", "our", "their", "its", "his", "her", "are", "was", "were", "been",
+    "being", "have", "has", "had", "will", "would", "can", "could", "should", "just", "premium",
+    "episode", "episodes", "patreon", "week", "late", "today", "coming", "gonna", "video",
+    "videos", "image", "images", "text", "post", "posts", "new", "part", "full", "archive",
+    "update", "updates", "official", "trailer", "clip", "teaser", "final", "first", "last", "next",
+    "more", "most", "some", "such", "only", "own", "same", "than", "too", "very", "dont", "doesnt",
+    "didnt", "isnt", "arent", "wasnt", "werent", "wont", "cant",
+];
+
+fn normalize_category_text(title: &str, drop_brackets: bool) -> String {
+    let mut output = String::with_capacity(title.len());
+    let mut bracket_depth = 0usize;
+    for character in title.chars() {
+        if drop_brackets {
+            if character == '[' {
+                bracket_depth += 1;
+                output.push(' ');
+                continue;
+            }
+            if character == ']' {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                output.push(' ');
+                continue;
+            }
+            if bracket_depth > 0 {
+                continue;
+            }
+        }
+        let lower = character.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '-' {
+            output.push(lower);
+        } else {
+            output.push(' ');
+        }
+    }
+    output.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn category_token_ok(token: &str) -> bool {
+    token.len() >= 3
+        && !token.chars().all(|character| character.is_ascii_digit())
+        && !CATEGORY_STOP_WORDS.contains(&token)
+}
+
+fn title_case_phrase(phrase: &str) -> String {
+    phrase
+        .split_whitespace()
+        .map(|word| {
+            let mut capitalize = true;
+            let mut result = String::with_capacity(word.len());
+            for character in word.chars() {
+                if character.is_alphabetic() {
+                    if capitalize {
+                        result.extend(character.to_uppercase());
+                        capitalize = false;
+                    } else {
+                        result.extend(character.to_lowercase());
+                    }
+                } else {
+                    if character == '-' {
+                        capitalize = true;
+                    } else {
+                        capitalize = false;
+                    }
+                    result.push(character);
+                }
+            }
+            result
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn discover_categories(posts: &[&Post]) -> Vec<Category> {
+    let threshold = 5;
+    let mut bigrams: HashMap<String, usize> = HashMap::new();
+    let mut brackets: HashMap<String, usize> = HashMap::new();
+
+    for post in posts {
+        for part in post.title.split('[').skip(1) {
+            if let Some((tag, _)) = part.split_once(']') {
+                let normalized = normalize_category_text(tag, false);
+                let word_count = normalized.split_whitespace().count();
+                if word_count >= 2 && normalized.split_whitespace().any(category_token_ok) {
+                    *brackets.entry(normalized).or_default() += 1;
+                }
+            }
+        }
+
+        let normalized = normalize_category_text(&post.title, true);
+        let tokens = normalized
+            .split_whitespace()
+            .filter(|token| category_token_ok(token))
+            .collect::<Vec<_>>();
+        for pair in tokens.windows(2) {
+            *bigrams
+                .entry(format!("{} {}", pair[0], pair[1]))
+                .or_default() += 1;
+        }
+    }
+
+    let mut candidates: Vec<(usize, String, String)> = Vec::new();
+    for (needle, count) in brackets {
+        if count >= threshold {
+            candidates.push((count + 1, title_case_phrase(&needle), needle));
+        }
+    }
+    for (needle, count) in bigrams {
+        if count >= threshold {
+            candidates.push((count, title_case_phrase(&needle), needle));
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.2.len().cmp(&a.2.len()))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut selected: Vec<Category> = Vec::new();
+    for (_, label, needle) in candidates {
+        if selected.len() >= 6 {
+            break;
+        }
+        if selected
+            .iter()
+            .any(|category| category.needle.contains(&needle) || needle.contains(&category.needle))
+        {
+            continue;
+        }
+        selected.push(Category { label, needle });
+    }
+    selected
+}
+
+struct InstallTask {
+    tool: downloader::Tool,
+    receiver: Receiver<downloader::InstallEvent>,
+    progress: f32,
+    message: String,
+}
+
+struct RunTask {
+    receiver: Receiver<downloader::RunEvent>,
+    convert: bool,
+    started: SystemTime,
+}
+
+struct ConvertTask {
+    receiver: Receiver<downloader::ConvertEvent>,
+    progress: f32,
+    message: String,
+    started: Instant,
+    channel_id: Option<String>,
+    channel_name: Option<String>,
+}
+
+struct UpdateTask {
+    channel_id: String,
+    channel_name: String,
+    receiver: Receiver<downloader::UpdateEvent>,
+    message: String,
+}
+
 struct SeshatApp {
     catalog: Catalog,
     data_dir: PathBuf,
@@ -109,28 +615,171 @@ struct SeshatApp {
     filter: Filter,
     sort: Sort,
     search: String,
+    search_tokens: Vec<String>,
+    category_cache: HashMap<Option<String>, Vec<Category>>,
     dark: bool,
+    accent_name: String,
     player: Option<PlayerKind>,
+    player_pref: String,
+    player_volume: f64,
+    player_muted: bool,
+    player_captions: bool,
+    embedded: Option<video::MpvPlayer>,
+    video_fullscreen: bool,
+    video_controls_opacity: f32,
+    video_activity: Instant,
+    video_seek_preview: Option<f64>,
+    video_cursor_hidden: bool,
     notice: Option<(String, Instant)>,
     error: Option<String>,
     last_physical_width: f32,
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    download_open: bool,
+    download_scroll_reset: bool,
+    downloader_exe: Option<PathBuf>,
+    ffmpeg_exe: Option<PathBuf>,
+    download_url: String,
+    download_convert: bool,
+    patreon_signed_in: bool,
+    patreon_status_checked: Instant,
+    tour_active: bool,
+    tour_step: usize,
+    tour_completed: bool,
+    install_task: Option<InstallTask>,
+    run_task: Option<RunTask>,
+    convert_task: Option<ConvertTask>,
+    update_task: Option<UpdateTask>,
+    update_queue: VecDeque<String>,
+    startup_updates_started: bool,
+    channel_settings: Option<String>,
+    archival_channels: HashSet<String>,
+    auto_update_channels: HashSet<String>,
+    delete_channel: Option<String>,
+    logo_star: egui::TextureHandle,
+    logo_full: egui::TextureHandle,
+    github_mark: egui::TextureHandle,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    Library,
+    Appearance,
+    Playback,
+    Cache,
+    About,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 5] = [
+        Self::Library,
+        Self::Appearance,
+        Self::Playback,
+        Self::Cache,
+        Self::About,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Library => "Library",
+            Self::Appearance => "Appearance",
+            Self::Playback => "Playback",
+            Self::Cache => "Cache",
+            Self::About => "About",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TourTarget {
+    Home,
+    Channels,
+    Download,
+    Settings(SettingsTab),
+    Finish,
+}
+
+struct TourStep {
+    title: &'static str,
+    body: &'static str,
+    target: TourTarget,
+}
+
+const TOUR_STEPS: [TourStep; 7] = [
+    TourStep {
+        title: "Welcome to Seshat",
+        body: "Seshat turns your downloaded Patreon posts into a fast, local library. This short tour shows where channels, downloads, settings, and playback live. You can skip it at any time.",
+        target: TourTarget::Home,
+    },
+    TourStep {
+        title: "Your channels",
+        body: "Every downloaded creator lives in Channels, with banners, post counts, and categories. Click a channel to browse everything it contains.",
+        target: TourTarget::Channels,
+    },
+    TourStep {
+        title: "Add a channel",
+        body: "Open Download from the + button in the header. Paste a Patreon creator or post URL, choose whether to convert HLS streams to MP4, then download it into your archive.",
+        target: TourTarget::Download,
+    },
+    TourStep {
+        title: "Downloader and sign-in",
+        body: "Under Setup & tools, Seshat installs PatreonDownloader and FFmpeg. Sign in to Patreon once so future downloads can use the saved session headless in the background.",
+        target: TourTarget::Download,
+    },
+    TourStep {
+        title: "Make it yours",
+        body: "Settings > Appearance lets you switch between dark and light mode and choose an accent color. Changes are saved automatically.",
+        target: TourTarget::Settings(SettingsTab::Appearance),
+    },
+    TourStep {
+        title: "Choose your player",
+        body: "Settings > Playback controls whether videos play inside Seshat or in an external player. In-app videos have hover controls for play, seek, volume, captions, and fullscreen.",
+        target: TourTarget::Settings(SettingsTab::Playback),
+    },
+    TourStep {
+        title: "Find anything",
+        body: "Once your archive is populated, search, post-type filters, dynamic categories, and sorting make it easy to find a post. That's it - you're ready to explore. Replay this tour anytime from Settings > About.",
+        target: TourTarget::Finish,
+    },
+];
 
 impl SeshatApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        Self::apply_theme(&cc.egui_ctx, true);
-
+        let saved = load_settings();
+        let tour_completed = saved.tour_completed.unwrap_or(false);
         let data_dir = std::env::var_os("PATREON_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"E:\Patreon"));
+            .or(saved.data_dir)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+        let dark = saved.theme.as_deref() != Some("light");
+        let accent_name = saved.accent.unwrap_or_else(|| "white".to_owned());
+        let player_pref = saved.player.unwrap_or_else(|| "embedded".to_owned());
+        Self::apply_theme(&cc.egui_ctx, dark, accent_color(&accent_name));
+
         let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cache");
-        let player = player::find_player();
+        let player = player::find_player_for(&player_pref);
+        downloader::cleanup_placeholders(&data_dir);
 
         let (catalog, error) = match catalog::load_catalog(&data_dir, &cache_dir) {
             Ok(catalog) => (catalog, None),
             Err(error) => (Catalog::default(), Some(error)),
         };
+        let logo_star = load_logo_texture(
+            &cc.egui_ctx,
+            include_bytes!("../assets/logo_star.png"),
+            "seshat-logo-star",
+        );
+        let logo_full = load_logo_texture(
+            &cc.egui_ctx,
+            include_bytes!("../assets/logo_full.png"),
+            "seshat-logo-full",
+        );
+        let github_mark = load_logo_texture(
+            &cc.egui_ctx,
+            include_bytes!("../assets/github-mark-white.png"),
+            "seshat-github-mark",
+        );
 
         Self {
             catalog,
@@ -140,15 +789,54 @@ impl SeshatApp {
             filter: Filter::All,
             sort: Sort::Newest,
             search: String::new(),
-            dark: true,
+            search_tokens: Vec::new(),
+            category_cache: HashMap::new(),
+            dark,
+            accent_name,
             player,
+            player_pref,
+            player_volume: 100.0,
+            player_muted: false,
+            player_captions: true,
+            embedded: None,
+            video_fullscreen: false,
+            video_controls_opacity: 0.0,
+            video_activity: Instant::now(),
+            video_seek_preview: None,
+            video_cursor_hidden: false,
             notice: None,
             error,
             last_physical_width: 0.0,
+            settings_open: false,
+            settings_tab: SettingsTab::Library,
+            download_open: false,
+            download_scroll_reset: false,
+            downloader_exe: downloader::find_downloader(),
+            ffmpeg_exe: downloader::find_ffmpeg(),
+            download_url: String::new(),
+            download_convert: true,
+            patreon_signed_in: browser::has_saved_login(),
+            patreon_status_checked: Instant::now(),
+            tour_active: !tour_completed,
+            tour_step: 0,
+            tour_completed,
+            install_task: None,
+            run_task: None,
+            convert_task: None,
+            update_task: None,
+            update_queue: VecDeque::new(),
+            startup_updates_started: false,
+            channel_settings: None,
+            archival_channels: saved.archival.into_iter().collect(),
+            auto_update_channels: saved.auto_update.into_iter().collect(),
+            delete_channel: None,
+            logo_star,
+            logo_full,
+            github_mark,
         }
     }
 
-    fn apply_theme(ctx: &egui::Context, dark: bool) {
+    fn apply_theme(ctx: &egui::Context, dark: bool, accent: Color32) {
         let theme = if dark { Theme::Dark } else { Theme::Light };
         let mut style = (*ctx.style_of(theme)).clone();
         style.spacing.item_spacing = Vec2::new(9.0, 7.0);
@@ -192,17 +880,17 @@ impl SeshatApp {
             visuals.widgets.hovered.bg_fill = Color32::from_rgb(233, 233, 233);
             visuals.widgets.active.bg_fill = Color32::from_rgb(205, 205, 205);
         }
-        visuals.selection.bg_fill = if dark {
-            Color32::from_rgb(62, 62, 62)
-        } else {
-            Color32::from_rgb(218, 218, 218)
-        };
-        visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        visuals.hyperlink_color = if dark {
-            Color32::from_rgb(230, 230, 230)
-        } else {
-            Color32::from_rgb(25, 25, 25)
-        };
+        visuals.selection.bg_fill = accent;
+        let accent_luma = (accent.r() as u32 + accent.g() as u32 + accent.b() as u32) / 3;
+        visuals.selection.stroke = Stroke::new(
+            1.0,
+            if accent_luma > 155 {
+                Color32::from_rgb(18, 18, 18)
+            } else {
+                Color32::WHITE
+            },
+        );
+        visuals.hyperlink_color = accent;
         visuals.widgets.inactive.corner_radius = 8.0.into();
         visuals.widgets.hovered.corner_radius = 8.0.into();
         visuals.widgets.active.corner_radius = 8.0.into();
@@ -211,8 +899,30 @@ impl SeshatApp {
         ctx.set_theme(theme);
     }
 
+    fn draw_logo_star(&self, ui: &Ui, rect: Rect) {
+        paint_texture_fit(ui, rect, &self.logo_star);
+    }
+
+    fn draw_logo_full(&self, ui: &Ui, rect: Rect) {
+        paint_texture_fit(ui, rect, &self.logo_full);
+    }
+
     fn notify(&mut self, message: impl Into<String>) {
         self.notice = Some((message.into(), Instant::now()));
+    }
+
+    fn persist_settings(&mut self) {
+        if let Err(error) = save_settings(
+            &self.data_dir,
+            self.dark,
+            &self.accent_name,
+            &self.player_pref,
+            &self.archival_channels,
+            &self.auto_update_channels,
+            self.tour_completed,
+        ) {
+            self.notify(error);
+        }
     }
 
     fn reload(&mut self, announce: bool) {
@@ -221,6 +931,7 @@ impl SeshatApp {
                 let channels = catalog.channels.len();
                 let posts = catalog.posts.len();
                 self.catalog = catalog;
+                self.category_cache.clear();
                 self.error = None;
                 if announce {
                     self.notify(format!(
@@ -237,11 +948,15 @@ impl SeshatApp {
     }
 
     fn set_view(&mut self, view: View) {
-        let entering_channels = matches!(view, View::Channels) && self.view != View::Channels;
-        self.view = view;
-        if entering_channels {
-            self.reload(false);
+        let keep_video = self
+            .embedded
+            .as_ref()
+            .map(|player| matches!(&view, View::Watch(id) if id == player.post_id()))
+            .unwrap_or(false);
+        if !keep_video {
+            self.stop_video();
         }
+        self.view = view;
     }
 
     fn view_key(&self) -> String {
@@ -261,27 +976,39 @@ impl SeshatApp {
         }
     }
 
-    fn filtered_posts(&self, channel_id: Option<&str>) -> Vec<Post> {
-        let tokens = self
-            .search
-            .to_lowercase()
-            .split_whitespace()
-            .map(str::to_owned)
+    fn categories_for(&mut self, channel_id: Option<&str>) -> Vec<Category> {
+        let key = channel_id.map(str::to_owned);
+        if let Some(categories) = self.category_cache.get(&key) {
+            return categories.clone();
+        }
+        let posts = self
+            .catalog
+            .posts
+            .iter()
+            .filter(|post| channel_id.is_none_or(|id| post.channel_id == id))
             .collect::<Vec<_>>();
+        let categories = discover_categories(&posts);
+        self.category_cache.insert(key, categories.clone());
+        categories
+    }
 
+    fn filtered_posts(&self, channel_id: Option<&str>) -> Vec<&Post> {
         let mut posts = self
             .catalog
             .posts
             .iter()
             .filter(|post| channel_id.is_none_or(|id| post.channel_id == id))
             .filter(|post| self.filter.matches(post))
-            .filter(|post| tokens.iter().all(|token| post.search_text.contains(token)))
-            .cloned()
+            .filter(|post| {
+                self.search_tokens
+                    .iter()
+                    .all(|token| post.search_text.contains(token))
+            })
             .collect::<Vec<_>>();
 
         match self.sort {
-            Sort::Newest => posts.sort_by(|a, b| b.published_at.cmp(&a.published_at)),
-            Sort::Oldest => posts.sort_by(|a, b| a.published_at.cmp(&b.published_at)),
+            Sort::Newest => {}
+            Sort::Oldest => posts.reverse(),
             Sort::Longest => posts.sort_by(|a, b| {
                 b.duration
                     .partial_cmp(&a.duration)
@@ -292,10 +1019,63 @@ impl SeshatApp {
         posts
     }
 
+    fn filtered_count(&self, channel_id: Option<&str>) -> usize {
+        self.catalog
+            .posts
+            .iter()
+            .filter(|post| channel_id.is_none_or(|id| post.channel_id == id))
+            .filter(|post| self.filter.matches(post))
+            .filter(|post| {
+                self.search_tokens
+                    .iter()
+                    .all(|token| post.search_text.contains(token))
+            })
+            .count()
+    }
+
+    fn prefers_embedded(&self) -> bool {
+        matches!(self.player_pref.as_str(), "embedded" | "auto")
+    }
+
+    fn stop_video(&mut self) {
+        self.embedded = None;
+        self.video_controls_opacity = 0.0;
+        self.video_seek_preview = None;
+    }
+
     fn play_post(&mut self, post_id: &str) {
         let Some(post) = self.catalog.post(post_id).cloned() else {
             return;
         };
+        if self.prefers_embedded() {
+            if let Some(video_path) = post.video_path.as_ref() {
+                if !video::library_available() {
+                    self.notify("In-app playback needs libmpv-2.dll. Opening the external player.");
+                } else {
+                    match video::MpvPlayer::open(
+                        &post.id,
+                        video_path,
+                        self.player_volume,
+                        self.player_muted,
+                        self.player_captions,
+                    ) {
+                        Ok(player) => {
+                            self.stop_video();
+                            self.embedded = Some(player);
+                            self.video_controls_opacity = 1.0;
+                            self.video_activity = Instant::now();
+                            self.notify("Playing in Seshat.");
+                            return;
+                        }
+                        Err(error) => {
+                            self.notify(format!(
+                                "In-app playback unavailable ({error}). Opening the external player."
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let Some(player) = self.player.clone() else {
             self.notify("No video player found. Install mpv, ffplay, or VLC.");
             return;
@@ -304,6 +1084,293 @@ impl SeshatApp {
         match player::play(&post, &player, &watch_dir) {
             Ok(()) => self.notify(format!("Opening {}...", player.name())),
             Err(error) => self.notify(error),
+        }
+    }
+
+    fn start_tour(&mut self) {
+        self.stop_video();
+        self.video_fullscreen = false;
+        self.tour_active = true;
+        self.tour_step = 0;
+        self.apply_tour_step();
+    }
+
+    fn apply_tour_step(&mut self) {
+        let step = &TOUR_STEPS[self.tour_step.min(TOUR_STEPS.len() - 1)];
+        match step.target {
+            TourTarget::Home | TourTarget::Finish => {
+                self.settings_open = false;
+                self.download_open = false;
+                self.view = View::Home;
+            }
+            TourTarget::Channels => {
+                self.settings_open = false;
+                self.download_open = false;
+                self.view = View::Channels;
+            }
+            TourTarget::Download => {
+                self.settings_open = false;
+                self.download_open = true;
+                self.download_scroll_reset = true;
+            }
+            TourTarget::Settings(tab) => {
+                self.download_open = false;
+                self.settings_open = true;
+                self.settings_tab = tab;
+            }
+        }
+    }
+
+    fn finish_tour(&mut self, completed: bool) {
+        self.tour_active = false;
+        self.tour_step = 0;
+        self.settings_open = false;
+        self.download_open = false;
+        self.view = View::Home;
+        self.tour_completed = true;
+        self.persist_settings();
+        self.notify(if completed {
+            "Guided tour finished - replay it any time in Settings > About."
+        } else {
+            "Tour skipped - replay it any time in Settings > About."
+        });
+    }
+
+    fn tour_modal(&mut self, ctx: &egui::Context) {
+        if !self.tour_active {
+            return;
+        }
+        let step_index = self.tour_step.min(TOUR_STEPS.len() - 1);
+        let step = &TOUR_STEPS[step_index];
+        let last_step = step_index + 1 >= TOUR_STEPS.len();
+        let empty_archive = self.catalog.channels.is_empty();
+        let body = match (step_index, empty_archive) {
+            (0, true) => {
+                "Seshat is ready for your first archive. This short tour shows how to add channels, manage downloads, and make the app your own."
+            }
+            (0, false) => {
+                "Your Patreon archive is organized into a fast, local library. This short tour shows where channels, downloads, settings, and playback live."
+            }
+            (1, true) => {
+                "Channels you add will appear here, with banners and post counts. Use the next step to archive your first creator."
+            }
+            (6, true) => {
+                "Once your first channel is downloaded, search, post-type filters, dynamic categories, and sorting will help you find posts. Replay this tour anytime from Settings > About."
+            }
+            _ => step.body,
+        };
+
+        let theme = if self.dark { Theme::Dark } else { Theme::Light };
+        let visuals = ctx.style_of(theme).visuals.clone();
+        let mut next = false;
+        let mut back = false;
+        let mut skip = false;
+        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+
+        let backdrop_rect = ctx.viewport_rect();
+        egui::Area::new(egui::Id::unique("seshat-tour-backdrop"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(backdrop_rect.min)
+            .show(ctx, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(backdrop_rect.size(), Sense::click_and_drag());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            });
+
+        egui::Area::new(egui::Id::unique("seshat-tour-card"))
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(visuals.window_fill)
+                    .corner_radius(18.0)
+                    .inner_margin(Margin::symmetric(28, 24))
+                    .stroke(Stroke::new(
+                        1.0,
+                        visuals.widgets.noninteractive.bg_stroke.color,
+                    ))
+                    .show(ui, |ui| {
+                        ui.set_width(540.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(
+                                RichText::new("GUIDED TOUR")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(visuals.weak_text_color()),
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} / {}",
+                                        step_index + 1,
+                                        TOUR_STEPS.len()
+                                    ))
+                                    .size(10.5)
+                                    .color(visuals.weak_text_color()),
+                                ));
+                            });
+                        });
+                        ui.add_space(8.0);
+                        let (progress, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 3.0),
+                            Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(progress, 1.5, visuals.widgets.inactive.bg_fill);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                progress.min,
+                                Vec2::new(
+                                    progress.width()
+                                        * ((step_index + 1) as f32 / TOUR_STEPS.len() as f32),
+                                    progress.height(),
+                                ),
+                            ),
+                            1.5,
+                            accent_color(&self.accent_name),
+                        );
+                        ui.add_space(16.0);
+                        ui.add(egui::Label::new(
+                            RichText::new(step.title).size(24.0).strong(),
+                        ));
+                        ui.add_space(9.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(body)
+                                    .size(13.5)
+                                    .color(visuals.weak_text_color()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(20.0);
+                        ui.horizontal(|ui| {
+                            if !last_step && ui.link("Skip tour").clicked() {
+                                skip = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let label = if last_step { "Finish" } else { "Next" };
+                                let (fill, text_color) = if visuals.dark_mode {
+                                    (Color32::WHITE, Color32::BLACK)
+                                } else {
+                                    (Color32::from_rgb(24, 24, 24), Color32::WHITE)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label).strong().color(text_color),
+                                        )
+                                        .fill(fill)
+                                        .corner_radius(8.0)
+                                        .min_size(Vec2::new(96.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    next = true;
+                                }
+                                if step_index > 0
+                                    && ui
+                                        .add(
+                                            egui::Button::new("Back")
+                                                .min_size(Vec2::new(72.0, 34.0)),
+                                        )
+                                        .clicked()
+                                {
+                                    back = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if skip || escape {
+            self.finish_tour(false);
+        } else if next {
+            if last_step {
+                self.finish_tour(true);
+            } else {
+                self.tour_step += 1;
+                self.apply_tour_step();
+                ctx.request_repaint();
+            }
+        } else if back {
+            self.tour_step = self.tour_step.saturating_sub(1);
+            self.apply_tour_step();
+            ctx.request_repaint();
+        }
+    }
+
+    fn titlebar(&self, ui: &mut Ui) {
+        let height = 34.0;
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
+
+        let maximized = ui
+            .ctx()
+            .input(|input| input.viewport().maximized.unwrap_or(false));
+        let button_width = 46.0;
+        let buttons_width = button_width * 3.0;
+        let drag_rect = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right() - buttons_width, rect.bottom()),
+        );
+        let drag = ui.interact(
+            drag_rect,
+            ui.scope_id().with("custom-titlebar-drag"),
+            Sense::click_and_drag(),
+        );
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+        if drag.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if drag.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+
+        let y = rect.top();
+        let mut x = rect.right() - buttons_width;
+        let minimize_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(button_width, height));
+        if window_button(
+            ui,
+            minimize_rect,
+            TitleButton::Minimize,
+            "titlebar-minimize",
+        )
+        .clicked()
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        x += button_width;
+
+        let maximize_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(button_width, height));
+        if window_button(
+            ui,
+            maximize_rect,
+            if maximized {
+                TitleButton::Restore
+            } else {
+                TitleButton::Maximize
+            },
+            "titlebar-maximize",
+        )
+        .clicked()
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+        x += button_width;
+
+        let close_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(button_width, height));
+        if window_button(ui, close_rect, TitleButton::Close, "titlebar-close").clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -320,63 +1387,1985 @@ impl SeshatApp {
         });
     }
 
+    fn settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+
+        let theme = if self.dark { Theme::Dark } else { Theme::Light };
+        let visuals = ctx.style_of(theme).visuals.clone();
+        let mut choose_folder = false;
+        let mut use_default = false;
+        let mut close = false;
+        let mut clear_cache = false;
+        let mut clear_resume = false;
+        let mut open_cache = false;
+        let mut replay_tour = false;
+
+        egui::Modal::new(egui::Id::unique("seshat-settings-modal"))
+            .backdrop_color(Color32::from_black_alpha(185))
+            .frame(
+                Frame::NONE
+                    .fill(visuals.window_fill)
+                    .corner_radius(16.0)
+                    .inner_margin(Margin::symmetric(24, 20))
+                    .stroke(Stroke::new(
+                        1.0,
+                        visuals.widgets.noninteractive.bg_stroke.color,
+                    )),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(760.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(
+                        RichText::new("Settings").size(24.0).strong(),
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if modal_close_button(ui).on_hover_text("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(12.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(150.0, 440.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(150.0);
+                            for tab in SettingsTab::ALL {
+                                if nav_tab(ui, tab.label(), self.settings_tab == tab, None)
+                                    .clicked()
+                                {
+                                    self.settings_tab = tab;
+                                }
+                                ui.add_space(2.0);
+                            }
+                        },
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(540.0, 440.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(540.0);
+                            ui.set_min_height(440.0);
+                            match self.settings_tab {
+                                SettingsTab::Library => {
+                                    settings_header(ui, SettingsTab::Library, &visuals);
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "Seshat scans every immediate subfolder containing page_*.json as a channel.",
+                                        )
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Archive folder").size(13.0).strong(),
+                                    ));
+                                    ui.add_space(5.0);
+                                    settings_path_box(ui, &visuals, &self.data_dir.display().to_string());
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Choose folder").clicked() {
+                                            choose_folder = true;
+                                        }
+                                        if ui.button("Use default").clicked() {
+                                            use_default = true;
+                                        }
+                                        if ui.button("Rescan").clicked() {
+                                            self.reload(true);
+                                            self.enqueue_auto_updates(true);
+                                        }
+                                    });
+                                    ui.add_space(12.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} channels | {} posts",
+                                            self.catalog.channels.len(),
+                                            self.catalog.posts.len()
+                                        ))
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ));
+                                    ui.add_space(16.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "Settings file: {}",
+                                            settings_path().display()
+                                        ))
+                                        .size(10.5)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                }
+                                SettingsTab::Appearance => {
+                                    settings_header(ui, SettingsTab::Appearance, &visuals);
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Theme").size(13.0).strong(),
+                                    ));
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if theme_button(ui, self.dark)
+                                            .on_hover_text("Toggle theme")
+                                            .clicked()
+                                        {
+                                            self.dark = !self.dark;
+                                            Self::apply_theme(
+                                                ctx,
+                                                self.dark,
+                                                accent_color(&self.accent_name),
+                                            );
+                                            self.persist_settings();
+                                        }
+                                        ui.add_space(7.0);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.add(egui::Label::new(
+                                                RichText::new(if self.dark {
+                                                    "Dark theme"
+                                                } else {
+                                                    "Light theme"
+                                                })
+                                                .size(13.0)
+                                                .strong(),
+                                            ));
+                                            ui.add(egui::Label::new(
+                                                RichText::new(
+                                                    "Click the icon to switch appearance.",
+                                                )
+                                                .size(10.5)
+                                                .color(visuals.weak_text_color()),
+                                            ));
+                                        });
+                                    });
+
+                                    ui.add_space(18.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Accent color").size(13.0).strong(),
+                                    ));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{} · used for selections, links, and active highlights.",
+                                                accent_label(&self.accent_name)
+                                            ))
+                                            .size(11.0)
+                                            .color(visuals.weak_text_color()),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(8.0);
+                                    let mut chosen_accent = None;
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (key, label, rgb) in ACCENT_OPTIONS {
+                                            let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                            let selected = self.accent_name == *key;
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                Vec2::splat(30.0),
+                                                Sense::click(),
+                                            );
+                                            let painter = ui.painter();
+                                            if response.hovered() {
+                                                painter.circle_filled(
+                                                    rect.center(),
+                                                    15.0,
+                                                    if self.dark {
+                                                        Color32::from_white_alpha(18)
+                                                    } else {
+                                                        Color32::from_black_alpha(14)
+                                                    },
+                                                );
+                                            }
+                                            painter.circle_filled(rect.center(), 10.0, color);
+                                            painter.circle_stroke(
+                                                rect.center(),
+                                                if selected { 13.0 } else { 12.0 },
+                                                Stroke::new(
+                                                    if selected { 1.6 } else { 1.0 },
+                                                    if selected {
+                                                        visuals.text_color()
+                                                    } else {
+                                                        visuals.weak_text_color()
+                                                    },
+                                                ),
+                                            );
+                                            if response.clicked() {
+                                                chosen_accent = Some(*key);
+                                            }
+                                            response.on_hover_text(*label);
+                                        }
+                                    });
+                                    if let Some(key) = chosen_accent {
+                                        self.accent_name = key.to_owned();
+                                        Self::apply_theme(
+                                            ctx,
+                                            self.dark,
+                                            accent_color(&self.accent_name),
+                                        );
+                                        self.persist_settings();
+                                    }
+
+                                    ui.add_space(18.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Logo").size(13.0).strong(),
+                                    ));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "The white Seal of Seshat mark is used in the header badge and on the home banner.",
+                                            )
+                                            .size(12.0)
+                                            .color(visuals.weak_text_color()),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                SettingsTab::Playback => {
+                                    settings_header(ui, SettingsTab::Playback, &visuals);
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "MP4s play inside Seshat by default using libmpv. Choose an external player if you prefer, or switch back to the in-app player.",
+                                        )
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    ui.add_space(12.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Label::new(
+                                            RichText::new("Preferred player").size(13.0).strong(),
+                                        ));
+                                        let before = self.player_pref.clone();
+                                        egui::ComboBox::from_id_salt("player-pref")
+                                            .selected_text(player_preference_label(
+                                                &self.player_pref,
+                                            ))
+                                            .show_ui(ui, |ui| {
+                                                for (key, label) in [
+                                                    ("embedded", "In-app player"),
+                                                    ("auto", "Auto detect"),
+                                                    ("mpv", "mpv"),
+                                                    ("ffplay", "ffplay"),
+                                                    ("vlc", "VLC"),
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut self.player_pref,
+                                                        key.to_owned(),
+                                                        label,
+                                                    );
+                                                }
+                                            });
+                                        if self.player_pref != before {
+                                            self.player = player::find_player_for(
+                                                &self.player_pref,
+                                            );
+                                            if !self.prefers_embedded() {
+                                                self.stop_video();
+                                            }
+                                            self.persist_settings();
+                                            if self.player.is_none() {
+                                                self.notify(
+                                                    "No matching player was found. Seshat will use the next available player.",
+                                                );
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "Detected: {}",
+                                            self.player
+                                                .as_ref()
+                                                .map(PlayerKind::name)
+                                                .unwrap_or("none")
+                                        ))
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ));
+                                    ui.add_space(4.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(if video::library_available() {
+                                            "In-app renderer ready (libmpv)".to_owned()
+                                        } else {
+                                            "In-app renderer unavailable - add libmpv-2.dll to %APPDATA%\\SeshatArchive\\tools\\libmpv".to_owned()
+                                        })
+                                        .size(11.5)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    ui.add_space(16.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Resume history").size(13.0).strong(),
+                                    ));
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "External mpv stores resume positions in the watch-later folder.",
+                                        )
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    ui.add_space(8.0);
+                                    if ui.button("Clear resume history").clicked() {
+                                        clear_resume = true;
+                                    }
+                                }
+                                SettingsTab::Cache => {
+                                    settings_header(ui, SettingsTab::Cache, &visuals);
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "Generated thumbnails, posters, display images, and mirrored remote artwork.",
+                                        )
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Cache folder").size(13.0).strong(),
+                                    ));
+                                    ui.add_space(5.0);
+                                    settings_path_box(ui, &visuals, &self.cache_dir.display().to_string());
+                                    ui.add_space(8.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "Size: {:.1} MB",
+                                            directory_size(&self.cache_dir) as f64
+                                                / (1024.0 * 1024.0)
+                                        ))
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ));
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Open cache folder").clicked() {
+                                            open_cache = true;
+                                        }
+                                        if ui.button("Clear cached images").clicked() {
+                                            clear_cache = true;
+                                        }
+                                    });
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "Cleared images are regenerated the next time the archive is loaded.",
+                                        )
+                                        .size(11.0)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                }
+                                SettingsTab::About => {
+                                    settings_header(ui, SettingsTab::About, &visuals);
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Seshat Archive").size(18.0).strong(),
+                                    ));
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "Version {} | native Rust desktop app",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ));
+                                    ui.add_space(14.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} channels | {} posts | {} videos",
+                                            self.catalog.channels.len(),
+                                            self.catalog.posts.len(),
+                                            self.catalog.videos().count()
+                                        ))
+                                        .size(13.0),
+                                    ));
+                                    ui.add_space(8.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "Player: {}",
+                                            self.player
+                                                .as_ref()
+                                                .map(PlayerKind::name)
+                                                .unwrap_or("not found")
+                                        ))
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ));
+                                    ui.add_space(12.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "Named for Seshat, the Egyptian goddess of writing, records, and libraries.",
+                                        )
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    ui.add_space(18.0);
+                                    ui.separator();
+                                    ui.add_space(12.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Guided tour").size(13.0).strong(),
+                                    ));
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "Walk through adding channels, downloads, playback, and settings again.",
+                                        )
+                                        .size(11.5)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    ui.add_space(6.0);
+                                    if ui.button("Replay guided tour").clicked() {
+                                        replay_tour = true;
+                                    }
+                                }
+                            }
+                        },
+                    );
+                });
+            });
+
+        if choose_folder {
+            let mut dialog = rfd::FileDialog::new();
+            if self.data_dir.is_dir() {
+                dialog = dialog.set_directory(&self.data_dir);
+            }
+            if let Some(path) = dialog.pick_folder() {
+                self.data_dir = path;
+                self.persist_settings();
+                self.reload(true);
+            }
+        }
+        if use_default {
+            let path = PathBuf::from(DEFAULT_DATA_DIR);
+            if path != self.data_dir {
+                self.data_dir = path;
+                self.persist_settings();
+                self.reload(true);
+            }
+        }
+        if open_cache {
+            open_folder(&self.cache_dir);
+        }
+        if clear_cache {
+            match clear_cached_images(&self.cache_dir) {
+                Ok(()) => self.notify("Cached images cleared"),
+                Err(error) => self.notify(error),
+            }
+        }
+        if clear_resume {
+            match clear_resume_history(&self.cache_dir) {
+                Ok(()) => self.notify("Resume history cleared"),
+                Err(error) => self.notify(error),
+            }
+        }
+        if replay_tour {
+            self.settings_open = false;
+            self.start_tour();
+        }
+        if close {
+            self.settings_open = false;
+        }
+    }
+
+    fn poll_download_tasks(&mut self, ctx: &egui::Context) {
+        let mut active = false;
+
+        if let Some(mut task) = self.install_task.take() {
+            active = true;
+            let mut finished = None;
+            while let Ok(event) = task.receiver.try_recv() {
+                match event {
+                    downloader::InstallEvent::Progress(progress, message) => {
+                        task.progress = progress;
+                        task.message = message;
+                    }
+                    downloader::InstallEvent::Done(result) => {
+                        finished = Some(result);
+                        break;
+                    }
+                }
+            }
+            if let Some(result) = finished {
+                match result {
+                    Ok(path) => {
+                        match task.tool {
+                            downloader::Tool::Downloader => self.downloader_exe = Some(path),
+                            downloader::Tool::Ffmpeg => self.ffmpeg_exe = Some(path),
+                        }
+                        self.notify(format!("{} is ready.", task.tool.label()));
+                    }
+                    Err(error) => self.notify(error),
+                }
+            } else {
+                self.install_task = Some(task);
+            }
+        }
+
+        if let Some(task) = self.run_task.take() {
+            active = true;
+            let mut finished = None;
+            while let Ok(event) = task.receiver.try_recv() {
+                match event {
+                    downloader::RunEvent::Done(result) => {
+                        finished = Some(result);
+                        break;
+                    }
+                }
+            }
+            if let Some(result) = finished {
+                match result {
+                    Ok(target) => {
+                        let channel_id = target
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let channel_name = self
+                            .catalog
+                            .channel(&channel_id)
+                            .map(|channel| channel.name.clone())
+                            .unwrap_or_else(|| channel_id.clone());
+                        let archival = task.convert || self.archival_channels.contains(&channel_id);
+                        if archival {
+                            if let Some(ffmpeg) = self.ffmpeg_exe.clone() {
+                                self.notify("Download complete. Converting temporary streams...");
+                                self.convert_task = Some(ConvertTask {
+                                    receiver: downloader::start_conversion(
+                                        self.data_dir.clone(),
+                                        task.started,
+                                        ffmpeg,
+                                        true,
+                                    ),
+                                    progress: 0.0,
+                                    message: "Preparing conversion...".to_owned(),
+                                    started: Instant::now(),
+                                    channel_id: Some(channel_id),
+                                    channel_name: Some(channel_name),
+                                });
+                            } else {
+                                self.notify(
+                                    "Download complete. FFmpeg was not found, so streams were not converted.",
+                                );
+                                self.reload(false);
+                            }
+                        } else {
+                            self.notify("Download complete.");
+                            self.reload(false);
+                        }
+                    }
+                    Err(error) => {
+                        self.notify(friendly_download_error(error));
+                        self.reload(false);
+                    }
+                }
+            } else {
+                self.run_task = Some(task);
+            }
+        }
+
+        if let Some(mut task) = self.convert_task.take() {
+            active = true;
+            let mut finished = None;
+            while let Ok(event) = task.receiver.try_recv() {
+                match event {
+                    downloader::ConvertEvent::Progress(progress, message) => {
+                        task.progress = progress;
+                        task.message = message;
+                    }
+                    downloader::ConvertEvent::Done(result) => {
+                        finished = Some(result);
+                        break;
+                    }
+                }
+            }
+            if let Some(result) = finished {
+                let channel_name = task.channel_name.clone();
+                match result {
+                    Ok(0) => {
+                        if let Some(name) = channel_name {
+                            self.notify(format!("{name}: no temporary streams needed conversion."));
+                        } else {
+                            self.notify("Download complete. No new streams needed conversion.");
+                        }
+                    }
+                    Ok(count) => {
+                        if let Some(name) = channel_name {
+                            self.notify(format!(
+                                "Archived {count} {} for {name}; temporary files removed.",
+                                if count == 1 { "stream" } else { "streams" }
+                            ));
+                        } else {
+                            self.notify(format!(
+                                "Archived {count} {} with metadata and subtitles.",
+                                if count == 1 { "stream" } else { "streams" }
+                            ));
+                        }
+                    }
+                    Err(error) => self.notify(error),
+                }
+                self.reload(false);
+                self.start_next_update();
+            } else {
+                self.convert_task = Some(task);
+            }
+        }
+
+        if let Some(mut task) = self.update_task.take() {
+            active = true;
+            let mut finished = None;
+            while let Ok(event) = task.receiver.try_recv() {
+                match event {
+                    downloader::UpdateEvent::Status(message) => task.message = message,
+                    downloader::UpdateEvent::Done(result) => {
+                        finished = Some(result);
+                        break;
+                    }
+                }
+            }
+            if let Some(result) = finished {
+                let _ = task.channel_id;
+                match result {
+                    Ok(0) => self.notify(format!("{} is up to date.", task.channel_name)),
+                    Ok(count) => self.notify(format!(
+                        "Updated {}; archived {count} new {}.",
+                        task.channel_name,
+                        if count == 1 { "stream" } else { "streams" }
+                    )),
+                    Err(error) => self.notify(format!(
+                        "{}: {}",
+                        task.channel_name,
+                        friendly_download_error(error)
+                    )),
+                }
+                self.reload(false);
+                self.start_next_update();
+            } else {
+                self.update_task = Some(task);
+            }
+        }
+
+        if active {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else {
+            self.start_next_update();
+        }
+    }
+
+    fn enqueue_auto_updates(&mut self, announce: bool) {
+        if self.downloader_exe.is_none() {
+            if announce {
+                self.notify(
+                    "Auto-update needs PatreonDownloader. Open the download modal to install it.",
+                );
+            }
+            return;
+        }
+        let ids = self
+            .catalog
+            .channels
+            .iter()
+            .filter(|channel| {
+                self.auto_update_channels.contains(&channel.id)
+                    && !channel.patreon_url.trim().is_empty()
+            })
+            .map(|channel| channel.id.clone())
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            if announce {
+                self.notify("No channels have auto-update enabled.");
+            }
+            return;
+        }
+        let running = self
+            .update_task
+            .as_ref()
+            .map(|task| task.channel_id.clone());
+        for id in ids {
+            if running.as_deref() == Some(id.as_str()) || self.update_queue.contains(&id) {
+                continue;
+            }
+            self.update_queue.push_back(id);
+        }
+        self.start_next_update();
+    }
+
+    fn start_next_update(&mut self) {
+        if self.update_task.is_some()
+            || self.run_task.is_some()
+            || self.convert_task.is_some()
+            || self.install_task.is_some()
+        {
+            return;
+        }
+        while let Some(id) = self.update_queue.pop_front() {
+            let Some(channel) = self.catalog.channel(&id).cloned() else {
+                continue;
+            };
+            if channel.patreon_url.trim().is_empty() {
+                continue;
+            }
+            let Some(exe) = self.downloader_exe.clone() else {
+                continue;
+            };
+            let convert = self.archival_channels.contains(&id);
+            let ffmpeg = if convert {
+                self.ffmpeg_exe.clone()
+            } else {
+                None
+            };
+            let channel_path = self.data_dir.join(&channel.id);
+            let receiver = downloader::start_channel_update(
+                exe,
+                channel_posts_url(&channel.patreon_url),
+                channel_path,
+                ffmpeg,
+                convert,
+            );
+            self.update_task = Some(UpdateTask {
+                channel_id: id,
+                channel_name: channel.name.clone(),
+                receiver,
+                message: "Checking for new releases...".to_owned(),
+            });
+            self.notify(format!("Checking {} for new releases...", channel.name));
+            return;
+        }
+    }
+
+    fn download_modal(&mut self, ctx: &egui::Context) {
+        if !self.download_open {
+            return;
+        }
+        if self.patreon_status_checked.elapsed() >= Duration::from_secs(1) {
+            self.patreon_status_checked = Instant::now();
+            if let Ok(signed_in) = browser::saved_login_state() {
+                self.patreon_signed_in = signed_in;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let reset_scroll = self.download_scroll_reset;
+        self.download_scroll_reset = false;
+
+        let theme = if self.dark { Theme::Dark } else { Theme::Light };
+        let visuals = ctx.style_of(theme).visuals.clone();
+        let github_mark = self.github_mark.clone();
+        let installed = self.downloader_exe.clone();
+        let ffmpeg = self.ffmpeg_exe.clone();
+        let mut url = self.download_url.clone();
+        let mut convert = self.download_convert;
+        let content = ctx.content_rect();
+        let modal_width = (content.width() - 80.0).clamp(420.0, 820.0);
+        let body_height = (content.height() - 190.0).clamp(260.0, 640.0);
+
+        let channels: Vec<(String, String, String, usize)> = self
+            .catalog
+            .channels
+            .iter()
+            .map(|channel| {
+                let posts = self
+                    .catalog
+                    .posts
+                    .iter()
+                    .filter(|post| post.channel_id == channel.id)
+                    .count();
+                (
+                    channel.id.clone(),
+                    channel.name.clone(),
+                    channel.handle.clone(),
+                    posts,
+                )
+            })
+            .collect();
+
+        let mut close = false;
+        let mut install = None;
+        let mut start_download = false;
+        let mut open_github = false;
+        let mut open_ffmpeg = false;
+        let mut sign_in = false;
+        let mut forget_sign_in = false;
+        let mut open_channel_settings = None;
+
+        egui::Modal::new(egui::Id::unique("seshat-download-modal"))
+            .backdrop_color(Color32::from_black_alpha(185))
+            .frame(
+                Frame::NONE
+                    .fill(visuals.window_fill)
+                    .corner_radius(16.0)
+                    .inner_margin(Margin::symmetric(24, 20))
+                    .stroke(Stroke::new(
+                        1.0,
+                        visuals.widgets.noninteractive.bg_stroke.color,
+                    )),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(modal_width);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(egui::Label::new(
+                            RichText::new("Download from Patreon").size(24.0).strong(),
+                        ));
+                        ui.add(egui::Label::new(
+                            RichText::new("Add a creator's posts, videos, and metadata to your archive.")
+                                .size(11.5)
+                                .color(visuals.weak_text_color()),
+                        ));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if modal_close_button(ui).on_hover_text("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(12.0);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(modal_width, body_height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(modal_width);
+                        let mut modal_scroll = ScrollArea::vertical()
+                            .id_salt("download-modal-body")
+                            .max_height(body_height)
+                            .auto_shrink([false, false]);
+                        if reset_scroll {
+                            modal_scroll = modal_scroll.vertical_scroll_offset(0.0);
+                        }
+                        modal_scroll.show(ui, |ui| {
+                        if installed.is_some() {
+                            Frame::NONE
+                                .fill(visuals.faint_bg_color)
+                                .corner_radius(12.0)
+                                .inner_margin(Margin::symmetric(14, 12))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    visuals.widgets.noninteractive.bg_stroke.color,
+                                ))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Patreon link").size(13.0).strong(),
+                                    ));
+                                    ui.add_space(5.0);
+                                    ui.add_sized(
+                                        [ui.available_width(), 38.0],
+                                        TextEdit::singleline(&mut url)
+                                            .hint_text(
+                                                "https://www.patreon.com/creator or a post URL",
+                                            )
+                                            .margin(Margin::symmetric(12, 9)),
+                                    );
+                                    ui.add_space(5.0);
+                                    let valid = is_patreon_url(&url);
+                                    if !url.trim().is_empty() && !valid {
+                                        ui.colored_label(
+                                            Color32::from_rgb(226, 112, 112),
+                                            RichText::new(
+                                                "Enter a patreon.com creator page or post URL.",
+                                            )
+                                            .size(11.0),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Paste a post URL or the creator's home page to fetch its available content.",
+                                                )
+                                                .size(11.0)
+                                                .color(visuals.weak_text_color()),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(8.0);
+                                    note_box(
+                                        ui,
+                                        &visuals,
+                                        "Patreon videos are temporary HLS streams. Convert them to MP4 for a permanent archive; temporary playlists are removed after successful conversion.",
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(
+                                            &mut convert,
+                                            "Convert streams to MP4 for archival",
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if self.patreon_signed_in {
+                                                    ui.add(egui::Label::new(
+                                                        RichText::new("Signed in to Patreon")
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(74, 222, 128)),
+                                                    ));
+                                                } else if ui
+                                                    .link("Patreon sign-in")
+                                                    .on_hover_text(
+                                                        "Sign in once and store the session locally",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    sign_in = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if convert && ffmpeg.is_none() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "FFmpeg is required for conversion. Install it in Setup & tools.",
+                                                )
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(226, 112, 112)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(9.0);
+                                    let can_download = valid
+                                        && !url.trim().is_empty()
+                                        && self.run_task.is_none()
+                                        && self.convert_task.is_none()
+                                        && self.update_task.is_none()
+                                        && (!convert || ffmpeg.is_some());
+                                    let (fill, text_color) = if self.dark {
+                                        (Color32::WHITE, Color32::BLACK)
+                                    } else {
+                                        (Color32::from_rgb(24, 24, 24), Color32::WHITE)
+                                    };
+                                    let button = egui::Button::new(
+                                        RichText::new(if self.run_task.is_some() {
+                                            "Downloading..."
+                                        } else {
+                                            "Download to archive"
+                                        })
+                                        .size(13.0)
+                                        .strong()
+                                        .color(text_color),
+                                    )
+                                    .fill(fill)
+                                    .corner_radius(8.0)
+                                    .min_size(Vec2::new(ui.available_width(), 38.0));
+                                    if ui.add_enabled(can_download, button).clicked() {
+                                        start_download = true;
+                                    }
+                                });
+                            ui.add_space(14.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+                        }
+                        let mut setup_ui = |ui: &mut Ui| {
+                            download_hero(ui, installed.is_some(), &github_mark, &mut open_github);
+                            ui.add_space(12.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "PatreonDownloader fetches Patreon's temporary video streams along with post metadata, descriptions, embeds, campaign images, and JSON. It can download a single post or an entire creator page.",
+                                    )
+                                    .size(12.5)
+                                    .color(visuals.weak_text_color()),
+                                )
+                                .wrap(),
+                            );
+
+                            if installed.is_none() {
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    let (fill, text_color) = if self.dark {
+                                        (Color32::WHITE, Color32::BLACK)
+                                    } else {
+                                        (Color32::from_rgb(24, 24, 24), Color32::WHITE)
+                                    };
+                                    let enabled = self.install_task.is_none();
+                                    let button = egui::Button::new(
+                                        RichText::new("Download latest release")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(text_color),
+                                    )
+                                    .fill(fill)
+                                    .corner_radius(8.0)
+                                    .min_size(Vec2::new(190.0, 36.0));
+                                    if ui.add_enabled(enabled, button).clicked() {
+                                        install = Some(downloader::Tool::Downloader);
+                                    }
+                                    if github_button(ui, &github_mark)
+                                        .on_hover_text("Open AlexCSDev/PatreonDownloader on GitHub")
+                                        .clicked()
+                                    {
+                                        open_github = true;
+                                    }
+                                    ui.hyperlink_to(
+                                        RichText::new("AlexCSDev/PatreonDownloader").size(11.5),
+                                        downloader::DOWNLOADER_REPO,
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "The tool is MIT licensed and installed into Seshat's tools folder. Temporary streams should be converted before Patreon's links expire.",
+                                        )
+                                        .size(11.0)
+                                        .color(visuals.weak_text_color()),
+                                    )
+                                    .wrap(),
+                                );
+                            } else {
+                                ui.add_space(12.0);
+                                Frame::NONE
+                                    .fill(visuals.faint_bg_color)
+                                    .corner_radius(10.0)
+                                    .inner_margin(Margin::symmetric(12, 9))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.colored_label(
+                                                Color32::from_rgb(105, 196, 128),
+                                                RichText::new("?").size(12.0),
+                                            );
+                                            ui.add(egui::Label::new(
+                                                RichText::new("PatreonDownloader is installed")
+                                                    .size(12.5),
+                                            ));
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.button("Update").clicked()
+                                                        && self.install_task.is_none()
+                                                    {
+                                                        install = Some(
+                                                            downloader::Tool::Downloader,
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    installed
+                                                        .as_ref()
+                                                        .map(|path| path.display().to_string())
+                                                        .unwrap_or_default(),
+                                                )
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(visuals.weak_text_color()),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                            }
+
+                            ui.add_space(10.0);
+                            if let Some(path) = &ffmpeg {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(
+                                        Color32::from_rgb(105, 196, 128),
+                                        RichText::new("?").size(12.0),
+                                    );
+                                    ui.add(egui::Label::new(
+                                        RichText::new("FFmpeg is ready").size(11.5),
+                                    ));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(path.display().to_string())
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(visuals.weak_text_color()),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(
+                                        Color32::from_rgb(226, 112, 112),
+                                        RichText::new("FFmpeg is not installed.").size(11.5),
+                                    );
+                                    let enabled = !matches!(
+                                        &self.install_task,
+                                        Some(task) if task.tool == downloader::Tool::Ffmpeg
+                                    );
+                                    if ui
+                                        .add_enabled(enabled, egui::Button::new("Install FFmpeg"))
+                                        .clicked()
+                                    {
+                                        install = Some(downloader::Tool::Ffmpeg);
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "FFmpeg by the FFmpeg team ? Windows builds by BtbN",
+                                            )
+                                            .size(10.5)
+                                            .color(visuals.weak_text_color()),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.hyperlink_to("ffmpeg.org", downloader::FFMPEG_SITE);
+                                    if ui
+                                        .link("source")
+                                        .on_hover_text("BtbN/FFmpeg-Builds on GitHub")
+                                        .clicked()
+                                    {
+                                        open_ffmpeg = true;
+                                    }
+                                });
+                            }
+
+                            if let Some(task) = &self.install_task {
+                                ui.add_space(10.0);
+                                thin_progress_bar(
+                                    ui,
+                                    task.progress,
+                                    &format!("{}: {}", task.tool.label(), task.message),
+                                    None,
+                                );
+                            }
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                            ui.add(egui::Label::new(
+                                RichText::new("Patreon sign-in").size(12.5).strong(),
+                            ));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if self.patreon_signed_in {
+                                        "Patreon is connected. Downloads reuse the saved Chrome session in %APPDATA%\\SeshatArchive\\browser-profile."
+                                    } else {
+                                        "Sign in once to save your Patreon session locally. Chrome encrypts the cookies in an isolated profile under %APPDATA%\\SeshatArchive\\browser-profile, and normal downloads run Chrome headless in the background."
+                                    })
+                                    .size(10.5)
+                                    .color(visuals.weak_text_color()),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if self.patreon_signed_in {
+                                    signed_in_badge(ui);
+                                    ui.add_space(6.0);
+                                    if sign_out_button(ui).clicked() {
+                                        forget_sign_in = true;
+                                    }
+                                } else if ui.button("Sign in to Patreon").clicked() {
+                                    sign_in = true;
+                                }
+                            });
+                        };
+
+                        if installed.is_some() {
+                            egui::CollapsingHeader::new("Setup & tools")
+                                .default_open(false)
+                                .show(ui, |ui| setup_ui(ui));
+                            ui.add_space(12.0);
+                        } else {
+                            setup_ui(ui);
+                            ui.add_space(14.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+                        }
+
+                        if self.run_task.is_some() {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("PatreonDownloader is running...")
+                                            .size(11.5)
+                                            .color(visuals.weak_text_color()),
+                                    ),
+                                );
+                            });
+                        }
+
+                        if let Some(task) = &self.convert_task {
+                            ui.add_space(8.0);
+                            let eta = format_eta(task.progress, task.started);
+                            thin_progress_bar(
+                                ui,
+                                task.progress,
+                                &task.message,
+                                eta.as_deref(),
+                            );
+                        }
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(
+                                RichText::new("Archive channels").size(14.0).strong(),
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        channels.len(),
+                                        if channels.len() == 1 {
+                                            "channel"
+                                        } else {
+                                            "channels"
+                                        }
+                                    ))
+                                    .size(10.5)
+                                    .color(visuals.weak_text_color()),
+                                ));
+                            });
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Open a channel's settings for archival, auto-update, or deletion.",
+                                )
+                                .size(11.0)
+                                .color(visuals.weak_text_color()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+
+                        if channels.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("No channels are loaded in this archive.")
+                                        .size(12.0)
+                                        .color(visuals.weak_text_color()),
+                                )
+                                .wrap(),
+                            );
+                        } else {
+                            for (id, name, handle, posts) in &channels {
+                                Frame::NONE
+                                    .fill(visuals.widgets.inactive.bg_fill)
+                                    .corner_radius(10.0)
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (avatar, _) = ui.allocate_exact_size(
+                                                Vec2::new(28.0, 28.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                avatar.center(),
+                                                14.0,
+                                                Color32::from_rgb(58, 58, 58),
+                                            );
+                                            ui.painter().text(
+                                                avatar.center(),
+                                                Align2::CENTER_CENTER,
+                                                name.chars()
+                                                    .next()
+                                                    .unwrap_or('?')
+                                                    .to_uppercase()
+                                                    .to_string(),
+                                                FontId::proportional(13.0),
+                                                Color32::WHITE,
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.add(egui::Label::new(
+                                                    RichText::new(name).size(12.5).strong(),
+                                                ));
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{posts} posts ? {handle}"
+                                                        ))
+                                                        .size(10.5)
+                                                        .color(visuals.weak_text_color()),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if cog_button(ui)
+                                                        .on_hover_text("Channel settings")
+                                                        .clicked()
+                                                    {
+                                                        open_channel_settings = Some(id.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(5.0);
+                            }
+                        }
+                    });
+                    },
+                );
+            });
+
+        if sign_in {
+            if self.run_task.is_some() || self.update_task.is_some() {
+                self.notify("Wait for the current download to finish before signing in.");
+            } else {
+                match browser::open_login() {
+                    Ok(()) => self.notify(
+                        "Chrome opened for Patreon sign-in. Log in, then close the Chrome window.",
+                    ),
+                    Err(error) => self.notify(error),
+                }
+            }
+        }
+        if forget_sign_in {
+            match browser::forget_login() {
+                Ok(()) => {
+                    self.patreon_signed_in = false;
+                    self.patreon_status_checked = Instant::now();
+                    self.notify("Signed out of Patreon.");
+                }
+                Err(error) => self.notify(error),
+            }
+        }
+        if self.download_url != url {
+            self.download_url = url;
+        }
+        if self.download_convert != convert {
+            self.download_convert = convert;
+        }
+        if let Some(tool) = install {
+            if self.install_task.is_none() {
+                self.install_task = Some(InstallTask {
+                    tool,
+                    receiver: downloader::start_install(tool),
+                    progress: 0.0,
+                    message: "Starting...".to_owned(),
+                });
+            }
+        }
+        if start_download {
+            if let Some(exe) = self.downloader_exe.clone() {
+                let _ = fs::create_dir_all(&self.data_dir);
+                let known_channels = channels
+                    .iter()
+                    .map(|(id, name, _, _)| (id.clone(), name.clone()))
+                    .collect();
+                self.run_task = Some(RunTask {
+                    receiver: downloader::start_download(
+                        exe,
+                        self.download_url.trim().to_owned(),
+                        self.data_dir.clone(),
+                        known_channels,
+                    ),
+                    convert: self.download_convert,
+                    started: SystemTime::now(),
+                });
+            }
+        }
+        if open_github {
+            ctx.open_url(OpenUrl::new_tab(downloader::DOWNLOADER_REPO));
+        }
+        if open_ffmpeg {
+            ctx.open_url(OpenUrl::new_tab(downloader::FFMPEG_REPO));
+        }
+        if let Some(id) = open_channel_settings {
+            self.channel_settings = Some(id);
+            self.download_open = false;
+        }
+        if close {
+            self.download_open = false;
+        }
+    }
+
+    fn delete_channel_modal(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.delete_channel.clone() else {
+            return;
+        };
+        let name = self
+            .catalog
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .map(|channel| channel.name.clone())
+            .unwrap_or_else(|| id.clone());
+        let theme = if self.dark { Theme::Dark } else { Theme::Light };
+        let visuals = ctx.style_of(theme).visuals.clone();
+        let mut cancelling = false;
+        let mut confirming = false;
+
+        egui::Modal::new(egui::Id::unique("seshat-delete-channel-modal"))
+            .backdrop_color(Color32::from_black_alpha(200))
+            .frame(
+                Frame::NONE
+                    .fill(visuals.window_fill)
+                    .corner_radius(14.0)
+                    .inner_margin(Margin::symmetric(22, 18))
+                    .stroke(Stroke::new(
+                        1.0,
+                        visuals.widgets.noninteractive.bg_stroke.color,
+                    )),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                ui.add(egui::Label::new(
+                    RichText::new(format!("Delete {name}?")).size(20.0).strong(),
+                ));
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Are you sure? this will delete all of this channel's files!",
+                        )
+                        .size(13.0),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "The folder {} and its cached artwork will be removed permanently.",
+                            self.data_dir.join(&id).display()
+                        ))
+                        .size(11.0)
+                        .color(visuals.weak_text_color()),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Delete channel")
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(165, 48, 48))
+                            .corner_radius(8.0)
+                            .min_size(Vec2::new(120.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        confirming = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelling = true;
+                    }
+                });
+            });
+
+        if confirming {
+            let affected = match &self.view {
+                View::Channel(channel_id) => channel_id == &id,
+                View::Watch(post_id) => self
+                    .catalog
+                    .post(post_id)
+                    .map(|post| post.channel_id == id)
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if affected {
+                self.set_view(View::Home);
+            }
+            self.delete_channel = None;
+            match self.remove_channel_files(&id) {
+                Ok(()) => {
+                    self.reload(false);
+                    self.notify(format!("Deleted {name}."));
+                }
+                Err(error) => self.notify(error),
+            }
+        } else if cancelling {
+            self.delete_channel = None;
+        }
+    }
+
+    fn channel_settings_modal(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.channel_settings.clone() else {
+            return;
+        };
+        let Some(channel) = self.catalog.channel(&id).cloned() else {
+            self.channel_settings = None;
+            return;
+        };
+        let theme = if self.dark { Theme::Dark } else { Theme::Light };
+        let visuals = ctx.style_of(theme).visuals.clone();
+        let mut archival = self.archival_channels.contains(&id);
+        let mut auto_update = self.auto_update_channels.contains(&id);
+        let mut close = false;
+        let mut open_channel_folder = false;
+        let mut run_conversion = false;
+        let mut install_ffmpeg = false;
+        let mut open_ffmpeg = false;
+        let mut delete = false;
+        let channel_path = self.data_dir.join(&id);
+        let streams = channel.stream_count;
+        let archived = channel.archived_count;
+        let conversion = self
+            .convert_task
+            .as_ref()
+            .filter(|task| task.channel_id.as_deref() == Some(id.as_str()));
+        let can_run = streams > 0
+            && self.ffmpeg_exe.is_some()
+            && self.convert_task.is_none()
+            && self.update_task.is_none();
+        let conversion_progress =
+            conversion.map(|task| (task.progress, task.message.clone(), task.started));
+
+        egui::Modal::new(egui::Id::unique("seshat-channel-settings-modal"))
+            .backdrop_color(Color32::from_black_alpha(190))
+            .frame(
+                Frame::NONE
+                    .fill(visuals.window_fill)
+                    .corner_radius(16.0)
+                    .inner_margin(Margin::symmetric(22, 18))
+                    .stroke(Stroke::new(
+                        1.0,
+                        visuals.widgets.noninteractive.bg_stroke.color,
+                    )),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(egui::Label::new(
+                            RichText::new("Channel settings").size(22.0).strong(),
+                        ));
+                        ui.add(egui::Label::new(
+                            RichText::new(&channel.name)
+                                .size(12.0)
+                                .color(visuals.weak_text_color()),
+                        ));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if modal_close_button(ui).on_hover_text("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(12.0);
+                ui.add(egui::Label::new(
+                    RichText::new("MP4 archival").size(14.0).strong(),
+                ));
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut archival,
+                    "Enable MP4 archival for this channel",
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Converts temporary HLS streams to MP4, embeds available subtitles, and removes the temporary playlist after each successful conversion.",
+                        )
+                        .size(11.0)
+                        .color(visuals.weak_text_color()),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{streams} temporary {} · {archived} archived MP4 {}",
+                            if streams == 1 { "stream" } else { "streams" },
+                            if archived == 1 { "file" } else { "files" }
+                        ))
+                        .size(11.0)
+                        .color(visuals.weak_text_color()),
+                    ),
+                );
+                ui.add_space(5.0);
+                if let Some(path) = &self.ffmpeg_exe {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            Color32::from_rgb(105, 196, 128),
+                            RichText::new("●").size(12.0),
+                        );
+                        ui.add(egui::Label::new(
+                            RichText::new("FFmpeg ready").size(11.5),
+                        ));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(path.display().to_string())
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(visuals.weak_text_color()),
+                            )
+                            .truncate(),
+                        );
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            Color32::from_rgb(226, 112, 112),
+                            RichText::new("FFmpeg is required.").size(11.5),
+                        );
+                        if ui.button("Install FFmpeg").clicked() {
+                            install_ffmpeg = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "FFmpeg by the FFmpeg team · Windows builds by BtbN",
+                                )
+                                .size(10.0)
+                                .color(visuals.weak_text_color()),
+                            )
+                            .wrap(),
+                        );
+                        ui.hyperlink_to("ffmpeg.org", downloader::FFMPEG_SITE);
+                        if ui.link("source").clicked() {
+                            open_ffmpeg = true;
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                let (fill, text_color) = if self.dark {
+                    (Color32::WHITE, Color32::BLACK)
+                } else {
+                    (Color32::from_rgb(24, 24, 24), Color32::WHITE)
+                };
+                let button = egui::Button::new(
+                    RichText::new(if conversion.is_some() {
+                        "Archiving..."
+                    } else {
+                        "Run archival conversion now"
+                    })
+                    .size(12.0)
+                    .strong()
+                    .color(text_color),
+                )
+                .fill(fill)
+                .corner_radius(8.0)
+                .min_size(Vec2::new(210.0, 34.0));
+                if ui.add_enabled(can_run, button).clicked() {
+                    run_conversion = true;
+                }
+                if let Some((progress, message, started)) = conversion_progress {
+                    ui.add_space(6.0);
+                    let eta = format_eta(progress, started);
+                    thin_progress_bar(ui, progress, &message, eta.as_deref());
+                }
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(12.0);
+                ui.add(egui::Label::new(
+                    RichText::new("Auto-update").size(14.0).strong(),
+                ));
+                ui.add_space(4.0);
+                ui.add_enabled_ui(!channel.patreon_url.trim().is_empty(), |ui| {
+                    ui.checkbox(
+                        &mut auto_update,
+                        "Check for new releases on launch and refresh",
+                    );
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Runs PatreonDownloader for this creator, then runs MP4 archival if it is enabled. Existing archived MP4s are skipped so their temporary HLS files are not downloaded again.",
+                        )
+                        .size(11.0)
+                        .color(visuals.weak_text_color()),
+                    )
+                    .wrap(),
+                );
+                if channel.patreon_url.trim().is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "This channel has no Patreon URL in its metadata, so auto-update is unavailable.",
+                            )
+                            .size(10.5)
+                            .color(Color32::from_rgb(226, 112, 112)),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&channel.patreon_url)
+                                .monospace()
+                                .size(9.5)
+                                .color(visuals.weak_text_color()),
+                        )
+                        .truncate(),
+                    );
+                }
+                if self.downloader_exe.is_none() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "PatreonDownloader is not installed, so auto-update will not run until it is added from the Download modal.",
+                            )
+                            .size(10.5)
+                            .color(Color32::from_rgb(226, 112, 112)),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open channel folder").clicked() {
+                        open_channel_folder = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Delete channel")
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(238, 120, 120)),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(120, 35, 35, 60))
+                                .corner_radius(8.0),
+                            )
+                            .clicked()
+                        {
+                            delete = true;
+                        }
+                    });
+                });
+            });
+
+        if archival != self.archival_channels.contains(&id) {
+            if archival {
+                self.archival_channels.insert(id.clone());
+            } else {
+                self.archival_channels.remove(&id);
+            }
+            self.persist_settings();
+        }
+        if auto_update != self.auto_update_channels.contains(&id) {
+            if auto_update {
+                self.auto_update_channels.insert(id.clone());
+            } else {
+                self.auto_update_channels.remove(&id);
+            }
+            self.persist_settings();
+        }
+        if open_channel_folder {
+            open_folder(&channel_path);
+        }
+        if install_ffmpeg && self.install_task.is_none() {
+            self.install_task = Some(InstallTask {
+                tool: downloader::Tool::Ffmpeg,
+                receiver: downloader::start_install(downloader::Tool::Ffmpeg),
+                progress: 0.0,
+                message: "Starting...".to_owned(),
+            });
+        }
+        if run_conversion {
+            if let Some(ffmpeg) = self.ffmpeg_exe.clone() {
+                self.convert_task = Some(ConvertTask {
+                    receiver: downloader::start_channel_conversion(channel_path.clone(), ffmpeg),
+                    progress: 0.0,
+                    message: "Preparing conversion...".to_owned(),
+                    started: Instant::now(),
+                    channel_id: Some(id.clone()),
+                    channel_name: Some(channel.name.clone()),
+                });
+            }
+        }
+        if open_ffmpeg {
+            ctx.open_url(OpenUrl::new_tab(downloader::FFMPEG_REPO));
+        }
+        if delete {
+            self.channel_settings = None;
+            self.delete_channel = Some(id);
+        } else if close {
+            self.channel_settings = None;
+        }
+    }
+
+    fn remove_channel_files(&self, id: &str) -> Result<(), String> {
+        if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
+            return Err("That channel folder name is not safe to delete.".to_owned());
+        }
+        let folder = self.data_dir.join(id);
+        if folder.exists() {
+            fs::remove_dir_all(&folder)
+                .map_err(|error| format!("Could not delete {}: {error}", folder.display()))?;
+        }
+        let post_ids: Vec<String> = self
+            .catalog
+            .posts
+            .iter()
+            .filter(|post| post.channel_id == id)
+            .map(|post| post.id.clone())
+            .collect();
+        if let Ok(entries) = fs::read_dir(&self.cache_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let belongs = post_ids.iter().any(|post_id| {
+                    name.ends_with(&format!("_{post_id}.jpg"))
+                        || name.contains(&format!("{post_id}_"))
+                });
+                if belongs {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let watch_later = self.cache_dir.join("watch-later");
+        if let Ok(entries) = fs::read_dir(&watch_later) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if post_ids.iter().any(|post_id| name.contains(post_id)) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn header_inner(&mut self, ui: &mut Ui) {
         let mut next_view = None;
-        let mut toggle_theme = false;
+        let mut open_settings = false;
+        let mut open_download = false;
+        let mut refresh_requested = false;
 
-        ui.horizontal(|ui| {
-            let (logo_rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(logo_rect, 9.0, Color32::from_rgb(13, 13, 13));
-            painter.rect_stroke(
-                logo_rect.shrink(0.5),
-                9.0,
-                Stroke::new(1.0, Color32::from_white_alpha(22)),
-                StrokeKind::Inside,
-            );
-            paint_logo(painter, logo_rect.shrink(5.0), Color32::WHITE);
+        let row_height = 42.0;
+        let (row_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), row_height), Sense::hover());
 
-            ui.add_space(1.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add(egui::Label::new(
-                    RichText::new("Seshat").size(22.0).strong(),
-                ));
-                ui.add(egui::Label::new(
-                    RichText::new("ARCHIVE")
-                        .size(9.0)
-                        .strong()
-                        .color(ui.visuals().weak_text_color()),
-                ));
-            });
+        let brand_rect = Rect::from_min_size(row_rect.min, Vec2::new(220.0, row_height));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(brand_rect)
+                .layout(Layout::left_to_right(Align::Center))
+                .id_salt("header-brand"),
+            |ui| {
+                let (logo_rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(logo_rect, 9.0, Color32::from_rgb(13, 13, 13));
+                painter.rect_stroke(
+                    logo_rect.shrink(0.5),
+                    9.0,
+                    Stroke::new(1.0, Color32::from_white_alpha(22)),
+                    StrokeKind::Inside,
+                );
+                self.draw_logo_star(ui, logo_rect.shrink(6.0));
 
-            ui.add_space(22.0);
-            let search_width = (ui.available_width() - 120.0).clamp(240.0, 560.0);
-            let search = ui.add_sized(
-                [search_width, 34.0],
-                TextEdit::singleline(&mut self.search)
-                    .hint_text("Search the archive")
-                    .margin(Margin::symmetric(12, 8))
-                    .align(Align2::LEFT_CENTER),
-            );
-            if search.changed() && !matches!(self.view, View::Home | View::Channel(_)) {
+                ui.add_space(1.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(egui::Label::new(
+                        RichText::new("Seshat").size(22.0).strong(),
+                    ));
+                    ui.add(egui::Label::new(
+                        RichText::new("ARCHIVE")
+                            .size(9.0)
+                            .strong()
+                            .color(ui.visuals().weak_text_color()),
+                    ));
+                });
+            },
+        );
+
+        let search_width = (row_rect.width() * 0.42).clamp(280.0, 620.0);
+        let search_rect = Rect::from_center_size(
+            Pos2::new(row_rect.center().x, row_rect.center().y),
+            Vec2::new(search_width, 34.0),
+        );
+        let search = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(search_rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::TopDown))
+                    .id_salt("header-search"),
+                |ui| {
+                    ui.add_sized(
+                        [search_width, 34.0],
+                        TextEdit::singleline(&mut self.search)
+                            .hint_text("Search the archive")
+                            .desired_width(search_width)
+                            .margin(Margin::symmetric(12, 8))
+                            .align(Align2::LEFT_CENTER),
+                    )
+                },
+            )
+            .inner;
+        if search.changed() {
+            self.search_tokens = self
+                .search
+                .to_lowercase()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            if !matches!(self.view, View::Home | View::Channel(_)) {
                 next_view = Some(View::Home);
             }
-            if !self.search.is_empty() && ui.small_button("Clear").clicked() {
-                self.search.clear();
-                next_view = Some(View::Home);
-            }
+        }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button(if self.dark { "Light" } else { "Dark" })
-                    .on_hover_text("Toggle theme")
+        let download_rect = Rect::from_center_size(
+            Pos2::new(search_rect.right() + 22.0, row_rect.center().y),
+            Vec2::new(34.0, 34.0),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(download_rect)
+                .layout(Layout::centered_and_justified(egui::Direction::TopDown))
+                .id_salt("header-download"),
+            |ui| {
+                if plus_button(ui)
+                    .on_hover_text("Download from Patreon")
                     .clicked()
                 {
-                    toggle_theme = true;
+                    open_download = true;
                 }
-            });
-        });
+            },
+        );
+
+        let refresh_rect = Rect::from_center_size(
+            Pos2::new(row_rect.right() - 60.0, row_rect.center().y),
+            Vec2::new(34.0, 34.0),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(refresh_rect)
+                .layout(Layout::centered_and_justified(egui::Direction::TopDown))
+                .id_salt("header-refresh"),
+            |ui| {
+                if refresh_button(ui)
+                    .on_hover_text("Refresh and check for new releases")
+                    .clicked()
+                {
+                    refresh_requested = true;
+                }
+            },
+        );
+
+        let settings_rect = Rect::from_center_size(
+            Pos2::new(row_rect.right() - 20.0, row_rect.center().y),
+            Vec2::new(34.0, 34.0),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(settings_rect)
+                .layout(Layout::centered_and_justified(egui::Direction::TopDown))
+                .id_salt("header-settings"),
+            |ui| {
+                if settings_button(ui).on_hover_text("Settings").clicked() {
+                    open_settings = true;
+                }
+            },
+        );
 
         ui.add_space(5.0);
         let current_view = self.view.clone();
@@ -415,9 +3404,18 @@ impl SeshatApp {
         if let Some(view) = next_view {
             self.set_view(view);
         }
-        if toggle_theme {
-            self.dark = !self.dark;
-            Self::apply_theme(ui.ctx(), self.dark);
+        if open_settings {
+            self.settings_open = true;
+        }
+        if open_download {
+            self.download_open = true;
+            self.download_scroll_reset = true;
+            self.downloader_exe = downloader::find_downloader();
+            self.ffmpeg_exe = downloader::find_ffmpeg();
+        }
+        if refresh_requested {
+            self.reload(true);
+            self.enqueue_auto_updates(true);
         }
     }
 
@@ -426,7 +3424,7 @@ impl SeshatApp {
             self.archive_hero(ui);
         }
 
-        self.toolbar(ui, "Latest");
+        self.toolbar(ui, "Latest", self.filtered_count(None));
         let posts = self.filtered_posts(None);
         let mut open = None;
         self.render_grid(ui, &posts, &mut open);
@@ -460,12 +3458,9 @@ impl SeshatApp {
         );
 
         let logo_center = Pos2::new(rect.left() + 88.0, rect.center().y - 4.0);
-        painter.circle_filled(logo_center, 49.0, Color32::from_rgb(9, 9, 9));
-        painter.circle_stroke(logo_center, 49.0, Stroke::new(2.5, Color32::WHITE));
-        paint_logo(
-            &painter,
-            Rect::from_center_size(logo_center, Vec2::new(56.0, 56.0)),
-            Color32::WHITE,
+        self.draw_logo_full(
+            ui,
+            Rect::from_center_size(logo_center, Vec2::new(130.0, 195.0)),
         );
 
         let text_x = rect.left() + 166.0;
@@ -484,7 +3479,12 @@ impl SeshatApp {
             Color32::from_white_alpha(196),
         );
 
-        let video_count = self.catalog.videos().count();
+        let video_count = self
+            .catalog
+            .channels
+            .iter()
+            .map(|channel| channel.video_count)
+            .sum::<usize>();
         let mut chip_x = text_x;
         for label in [
             format!(
@@ -528,7 +3528,11 @@ impl SeshatApp {
         };
 
         self.channel_hero(ui, &channel);
-        self.toolbar(ui, "Latest from this channel");
+        self.toolbar(
+            ui,
+            "Latest from this channel",
+            self.filtered_count(Some(channel_id)),
+        );
         let posts = self.filtered_posts(Some(channel_id));
         let mut open = None;
         self.render_grid(ui, &posts, &mut open);
@@ -544,8 +3548,8 @@ impl SeshatApp {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 16.0, Color32::from_rgb(20, 20, 20));
-        if let Some(banner) = &channel.banner {
-            paint_image(ui, rect, banner, 16.0);
+        if channel.banner.is_some() {
+            paint_banner(ui, rect, channel, 16.0);
             painter.rect_filled(rect, 16.0, Color32::from_black_alpha(130));
         } else {
             painter.circle_filled(
@@ -616,20 +3620,23 @@ impl SeshatApp {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, section: &str) {
+    fn toolbar(&mut self, ui: &mut Ui, section: &str, count: usize) {
         ui.add_space(12.0);
+        let scope_channel = match &self.view {
+            View::Channel(id) => Some(id.clone()),
+            _ => None,
+        };
+        let mut filters = Filter::fixed().into_iter().collect::<Vec<_>>();
+        for category in self.categories_for(scope_channel.as_deref()) {
+            filters.push(Filter::Category(category));
+        }
+        if !filters.contains(&self.filter) {
+            self.filter = Filter::All;
+        }
+
         ui.horizontal(|ui| {
-            for filter in Filter::ALL {
-                if ui
-                    .add(
-                        egui::Button::new(filter.label())
-                            .selected(self.filter == filter)
-                            .frame(false)
-                            .corner_radius(8.0)
-                            .min_size(Vec2::new(0.0, 32.0)),
-                    )
-                    .clicked()
-                {
+            for filter in filters {
+                if filter_chip(ui, filter.label(), self.filter == filter).clicked() {
                     self.filter = filter;
                 }
             }
@@ -647,12 +3654,6 @@ impl SeshatApp {
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(RichText::new(section).size(20.0).strong()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let count = self
-                    .filtered_posts(match &self.view {
-                        View::Channel(id) => Some(id.as_str()),
-                        _ => None,
-                    })
-                    .len();
                 ui.add(egui::Label::new(
                     RichText::new(format!(
                         "{count} {}",
@@ -666,7 +3667,7 @@ impl SeshatApp {
         ui.add_space(7.0);
     }
 
-    fn render_grid(&self, ui: &mut Ui, posts: &[Post], open: &mut Option<String>) {
+    fn render_grid(&self, ui: &mut Ui, posts: &[&Post], open: &mut Option<String>) {
         if posts.is_empty() {
             Frame::NONE
                 .fill(ui.visuals().faint_bg_color)
@@ -698,20 +3699,53 @@ impl SeshatApp {
             .floor()
             .max(220.0);
 
-        egui::Grid::new("post-grid")
-            .num_columns(columns)
-            .spacing([gap, 18.0])
-            .show(ui, |ui| {
-                for (index, post) in posts.iter().enumerate() {
-                    let channel = self.catalog.channel_for_post(post);
-                    if post_card(ui, post, channel, card_width) {
-                        *open = Some(post.id.clone());
-                    }
-                    if (index + 1) % columns == 0 {
-                        ui.end_row();
-                    }
-                }
-            });
+        let image_height = (card_width * 9.0 / 16.0).round();
+        let row_height = image_height + 67.0;
+        let row_gap = 18.0;
+        let row_stride = row_height + row_gap;
+        let rows = posts.len().div_ceil(columns);
+        let clip = ui.clip_rect();
+        let grid_top = ui.cursor().top();
+        let (first_row, last_row) = if rows <= 6 || clip.height() <= 1.0 {
+            (0, rows)
+        } else {
+            let first = ((clip.top() - grid_top) / row_stride).floor().max(0.0) as usize;
+            let first = first.min(rows);
+            let last = ((((clip.bottom() - grid_top) / row_stride).ceil() as usize) + 1)
+                .min(rows)
+                .max(first);
+            (first, last)
+        };
+
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if first_row > 0 {
+                ui.add_space(first_row as f32 * row_stride);
+            }
+            for row in first_row..last_row {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(width, row_height),
+                    Layout::left_to_right(Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let start = row * columns;
+                        let end = (start + columns).min(posts.len());
+                        for post in &posts[start..end] {
+                            let channel = self.catalog.channel_for_post(post);
+                            if post_card(ui, post, channel, card_width) {
+                                *open = Some(post.id.clone());
+                            }
+                        }
+                    },
+                );
+                ui.add_space(row_gap);
+            }
+            let remaining = rows.saturating_sub(last_row);
+            if remaining > 0 {
+                ui.add_space(remaining as f32 * row_stride);
+            }
+        });
     }
 
     fn channels_view(&mut self, ui: &mut Ui) {
@@ -750,6 +3784,7 @@ impl SeshatApp {
             self.footer(ui);
             if rescan {
                 self.reload(true);
+                self.enqueue_auto_updates(true);
             }
             return;
         }
@@ -792,6 +3827,7 @@ impl SeshatApp {
         }
         if rescan {
             self.reload(true);
+            self.enqueue_auto_updates(true);
         }
     }
 
@@ -865,6 +3901,10 @@ impl SeshatApp {
                                     .open_url(OpenUrl::new_tab(post.patreon_url.clone()));
                             }
                             if post.has_video()
+                                && !self
+                                    .embedded
+                                    .as_ref()
+                                    .is_some_and(|player| player.post_id() == post.id)
                                 && ui
                                     .add(
                                         egui::Button::new(
@@ -891,13 +3931,6 @@ impl SeshatApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.add(egui::Label::new(
-                                    RichText::new(format!(
-                                        "{} comments",
-                                        format_count(post.comment_count)
-                                    ))
-                                    .size(12.0),
-                                ));
                                 ui.add(egui::Label::new(
                                     RichText::new(date_label(&post.published_at))
                                         .size(12.0)
@@ -984,7 +4017,33 @@ impl SeshatApp {
         }
     }
 
-    fn watch_media(&self, ui: &mut Ui, post: &Post) -> bool {
+    fn watch_media(&mut self, ui: &mut Ui, post: &Post) -> bool {
+        if post.kind == PostKind::Image {
+            let width = ui.available_width();
+            if let Some(image) = &post.image {
+                let (source_width, source_height) = if post.width > 0 && post.height > 0 {
+                    (post.width as f32, post.height as f32)
+                } else {
+                    (16.0, 9.0)
+                };
+                let max_height = 520.0;
+                let scale = (width / source_width).min(max_height / source_height);
+                let image_size = Vec2::new(source_width * scale, source_height * scale);
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(width, image_size.y.max(1.0)), Sense::hover());
+                if let Some(poster) = &post.poster {
+                    paint_image(ui, rect, poster, 14.0);
+                    ui.painter()
+                        .rect_filled(rect, 14.0, Color32::from_black_alpha(28));
+                } else {
+                    ui.painter().rect_filled(rect, 14.0, Color32::BLACK);
+                }
+                let destination = Rect::from_center_size(rect.center(), image_size);
+                paint_image(ui, destination, image, 14.0);
+            }
+            return false;
+        }
+
         let width = ui.available_width();
         let height = (width * 9.0 / 16.0).round();
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
@@ -992,6 +4051,38 @@ impl SeshatApp {
         painter.rect_filled(rect, 14.0, Color32::BLACK);
 
         if post.kind == PostKind::Video {
+            let playing_here = self
+                .embedded
+                .as_ref()
+                .map(|player| player.post_id() == post.id)
+                .unwrap_or(false);
+            if playing_here {
+                let finished = self
+                    .embedded
+                    .as_ref()
+                    .map(|player| player.is_finished())
+                    .unwrap_or(true);
+                if finished {
+                    self.stop_video();
+                    self.video_fullscreen = false;
+                } else {
+                    let frame = self.embedded.as_mut().and_then(|player| {
+                        player.frame(ui.ctx(), rect.size(), ui.ctx().pixels_per_point())
+                    });
+                    if let Some(texture) = frame {
+                        ui.painter().image(
+                            texture,
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    self.video_overlay(ui, rect, false);
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    return false;
+                }
+            }
+
             if let Some(poster) = &post.poster {
                 paint_image(ui, rect, poster, 14.0);
             }
@@ -1014,8 +4105,8 @@ impl SeshatApp {
             painter.text(
                 Pos2::new(center.x, center.y + 56.0),
                 Align2::CENTER_TOP,
-                if response.hovered() {
-                    "Play in mpv"
+                if response.hovered() && self.prefers_embedded() {
+                    "Play in Seshat"
                 } else {
                     "Play video"
                 },
@@ -1026,11 +4117,6 @@ impl SeshatApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             response.clicked()
-        } else if post.kind == PostKind::Image {
-            if let Some(image) = &post.image {
-                paint_image(ui, rect, image, 14.0);
-            }
-            false
         } else {
             Frame::NONE
                 .fill(Color32::from_rgb(24, 24, 24))
@@ -1040,7 +4126,10 @@ impl SeshatApp {
                     ui.set_min_height((height - 60.0).max(180.0));
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.add(egui::Label::new(
-                            RichText::new("TEXT POST").size(10.0).strong().color(ACCENT),
+                            RichText::new("TEXT POST")
+                                .size(10.0)
+                                .strong()
+                                .color(ui.visuals().hyperlink_color),
                         ));
                         ui.add_space(5.0);
                         ui.add(egui::Label::new(
@@ -1062,6 +4151,407 @@ impl SeshatApp {
                 });
             false
         }
+    }
+
+    fn video_overlay(&mut self, ui: &mut Ui, rect: Rect, fullscreen: bool) {
+        let state = match self.embedded.as_ref() {
+            Some(player) => player.state(),
+            None => return,
+        };
+        let now = Instant::now();
+        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
+        let inside = pointer
+            .map(|position| rect.contains(position))
+            .unwrap_or(false);
+        let moved = ui.ctx().input(|input| input.pointer.delta() != Vec2::ZERO);
+        if inside && moved {
+            self.video_activity = now;
+        }
+        let recently = now.duration_since(self.video_activity) < Duration::from_secs(3);
+        let target = if state.paused || recently { 1.0 } else { 0.0 };
+        let delta = ui.ctx().input(|input| input.stable_dt).clamp(0.0, 0.1);
+        self.video_controls_opacity +=
+            (target - self.video_controls_opacity) * (delta * 9.0).min(1.0);
+        if (self.video_controls_opacity - target).abs() < 0.01 {
+            self.video_controls_opacity = target;
+        }
+        let alpha = self.video_controls_opacity;
+
+        if alpha <= 0.01 {
+            self.set_cursor_hidden(fullscreen, ui.ctx());
+            if inside
+                && ui
+                    .ctx()
+                    .input(|input| input.pointer.button_clicked(egui::PointerButton::Primary))
+            {
+                self.video_activity = now;
+                if let Some(player) = self.embedded.as_ref() {
+                    player.set_paused(!state.paused);
+                }
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        self.set_cursor_hidden(false, ui.ctx());
+
+        let painter = ui.painter_at(rect);
+        let gradient_height = 132.0f32.min(rect.height() * 0.6);
+        for band in 0..12 {
+            let start = band as f32 / 12.0;
+            let end = (band + 1) as f32 / 12.0;
+            let strength = end * end * 215.0 * alpha;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.left(), rect.bottom() - gradient_height * (1.0 - start)),
+                    Pos2::new(rect.right(), rect.bottom() - gradient_height * (1.0 - end)),
+                ),
+                0.0,
+                Color32::from_black_alpha(strength as u8),
+            );
+        }
+
+        let row = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.bottom() - 34.0),
+            Vec2::new((rect.width() - 32.0).max(180.0), 40.0),
+        );
+        let white = |value: f32| Color32::from_white_alpha((value * alpha) as u8);
+        let duration = state.duration.max(0.0);
+        let position = self
+            .video_seek_preview
+            .unwrap_or(state.time)
+            .clamp(0.0, duration.max(0.001));
+
+        let mut toggle_pause = false;
+        let mut toggle_mute = false;
+        let mut toggle_captions = false;
+        let mut toggle_fullscreen = false;
+        let mut seek_to: Option<f64> = None;
+        let mut volume_to: Option<f64> = None;
+
+        let play_rect = Rect::from_center_size(
+            Pos2::new(row.left() + 18.0, row.center().y),
+            Vec2::splat(36.0),
+        );
+        if overlay_button(
+            ui,
+            play_rect,
+            "video-play",
+            if state.paused {
+                PlayerButton::Play
+            } else {
+                PlayerButton::Pause
+            },
+            alpha,
+            state.paused,
+            if state.paused { "Play" } else { "Pause" },
+        )
+        .clicked()
+        {
+            toggle_pause = true;
+        }
+
+        let time_x = row.left() + 44.0;
+        painter.text(
+            Pos2::new(time_x, row.center().y),
+            Align2::LEFT_CENTER,
+            format_time(position),
+            FontId::monospace(11.5),
+            white(225.0),
+        );
+
+        let trailing = 202.0;
+        let duration_width = 44.0;
+        let seek_left = time_x + 46.0 + 10.0;
+        let seek_width = (row.right() - trailing - duration_width - 8.0 - seek_left).max(52.0);
+        let seek_rect = Rect::from_min_max(
+            Pos2::new(seek_left, row.center().y - 10.0),
+            Pos2::new(seek_left + seek_width, row.center().y + 10.0),
+        );
+        let seek_response = ui.interact(
+            seek_rect,
+            ui.scope_id().with("video-seek"),
+            Sense::click_and_drag(),
+        );
+        if seek_response.dragged() || seek_response.clicked() {
+            if let Some(position) = seek_response.interact_pointer_pos() {
+                let fraction =
+                    ((position.x - seek_rect.left()) / seek_rect.width()).clamp(0.0, 1.0);
+                self.video_seek_preview = Some(fraction as f64 * duration);
+                seek_to = Some(fraction as f64 * duration);
+            }
+        }
+        if seek_response.drag_stopped() {
+            self.video_seek_preview = None;
+        }
+        let shown_fraction = if duration > 0.0 {
+            (position / duration) as f32
+        } else {
+            0.0
+        };
+        let track_y = row.center().y;
+        painter.line_segment(
+            [
+                Pos2::new(seek_left, track_y),
+                Pos2::new(seek_left + seek_width, track_y),
+            ],
+            Stroke::new(3.0, white(70.0)),
+        );
+        painter.line_segment(
+            [
+                Pos2::new(seek_left, track_y),
+                Pos2::new(seek_left + seek_width * shown_fraction, track_y),
+            ],
+            Stroke::new(3.0, white(235.0)),
+        );
+        if seek_response.hovered() || seek_response.dragged() {
+            painter.circle_filled(
+                Pos2::new(seek_left + seek_width * shown_fraction, track_y),
+                5.0,
+                white(255.0),
+            );
+        }
+        painter.text(
+            Pos2::new(seek_left + seek_width + 8.0, row.center().y),
+            Align2::LEFT_CENTER,
+            format_time(duration),
+            FontId::monospace(11.5),
+            white(170.0),
+        );
+
+        let volume_x = row.right() - trailing;
+        let mute_rect = Rect::from_center_size(
+            Pos2::new(volume_x + 17.0, row.center().y),
+            Vec2::splat(36.0),
+        );
+        if overlay_button(
+            ui,
+            mute_rect,
+            "video-mute",
+            if self.player_muted {
+                PlayerButton::Muted
+            } else {
+                PlayerButton::Volume
+            },
+            alpha,
+            self.player_muted,
+            if self.player_muted { "Unmute" } else { "Mute" },
+        )
+        .clicked()
+        {
+            toggle_mute = true;
+        }
+        let volume_bar = Rect::from_min_max(
+            Pos2::new(volume_x + 42.0, row.center().y - 10.0),
+            Pos2::new(volume_x + 112.0, row.center().y + 10.0),
+        );
+        let volume_response = ui.interact(
+            volume_bar,
+            ui.scope_id().with("video-volume"),
+            Sense::click_and_drag(),
+        );
+        let mut volume = self.player_volume.clamp(0.0, 100.0);
+        if volume_response.dragged() || volume_response.clicked() {
+            if let Some(position) = volume_response.interact_pointer_pos() {
+                let fraction =
+                    ((position.x - volume_bar.left()) / volume_bar.width()).clamp(0.0, 1.0);
+                volume = fraction as f64 * 100.0;
+                volume_to = Some(volume);
+            }
+        }
+        painter.line_segment(
+            [
+                Pos2::new(volume_bar.left(), track_y),
+                Pos2::new(volume_bar.right(), track_y),
+            ],
+            Stroke::new(3.0, white(70.0)),
+        );
+        painter.line_segment(
+            [
+                Pos2::new(volume_bar.left(), track_y),
+                Pos2::new(
+                    volume_bar.left() + volume_bar.width() * (volume / 100.0) as f32,
+                    track_y,
+                ),
+            ],
+            Stroke::new(3.0, white(235.0)),
+        );
+        if volume_response.hovered() || volume_response.dragged() {
+            painter.circle_filled(
+                Pos2::new(
+                    volume_bar.left() + volume_bar.width() * (volume / 100.0) as f32,
+                    track_y,
+                ),
+                4.5,
+                white(255.0),
+            );
+        }
+
+        let captions_rect = Rect::from_center_size(
+            Pos2::new(volume_x + 143.0, row.center().y),
+            Vec2::splat(36.0),
+        );
+        if overlay_button(
+            ui,
+            captions_rect,
+            "video-cc",
+            PlayerButton::Captions,
+            alpha,
+            self.player_captions,
+            if self.player_captions {
+                "Turn captions off"
+            } else {
+                "Turn captions on"
+            },
+        )
+        .clicked()
+        {
+            toggle_captions = true;
+        }
+        let fullscreen_rect = Rect::from_center_size(
+            Pos2::new(volume_x + 185.0, row.center().y),
+            Vec2::splat(36.0),
+        );
+        if overlay_button(
+            ui,
+            fullscreen_rect,
+            "video-fullscreen",
+            if fullscreen {
+                PlayerButton::ExitFullscreen
+            } else {
+                PlayerButton::Fullscreen
+            },
+            alpha,
+            false,
+            if fullscreen {
+                "Exit fullscreen (Esc)"
+            } else {
+                "Fullscreen"
+            },
+        )
+        .clicked()
+        {
+            toggle_fullscreen = true;
+        }
+
+        if inside {
+            let click = ui
+                .ctx()
+                .input(|input| input.pointer.button_clicked(egui::PointerButton::Primary));
+            if let Some(position) = pointer {
+                if click && !row.contains(position) {
+                    toggle_pause = true;
+                    self.video_activity = now;
+                }
+            }
+        }
+
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if ui.ctx().input(|input| input.key_pressed(egui::Key::Space)) {
+                toggle_pause = true;
+            }
+            if ui
+                .ctx()
+                .input(|input| input.key_pressed(egui::Key::ArrowLeft))
+            {
+                seek_to = Some((state.time - 5.0).max(0.0));
+            }
+            if ui
+                .ctx()
+                .input(|input| input.key_pressed(egui::Key::ArrowRight))
+            {
+                seek_to = Some((state.time + 5.0).min(duration));
+            }
+        }
+
+        if let Some(player) = self.embedded.as_ref() {
+            if toggle_pause {
+                player.set_paused(!state.paused);
+                self.video_activity = Instant::now();
+            }
+            if let Some(seconds) = seek_to {
+                player.seek(seconds);
+                self.video_activity = Instant::now();
+            }
+            if let Some(volume) = volume_to {
+                self.player_volume = volume;
+                player.set_volume(volume);
+                self.video_activity = Instant::now();
+            }
+            if toggle_mute {
+                self.player_muted = !self.player_muted;
+                player.set_muted(self.player_muted);
+                self.video_activity = Instant::now();
+            }
+            if toggle_captions {
+                self.player_captions = !self.player_captions;
+                player.set_captions(self.player_captions);
+                self.video_activity = Instant::now();
+            }
+        }
+        if toggle_fullscreen {
+            let ctx = ui.ctx().clone();
+            if fullscreen {
+                self.leave_video_fullscreen(&ctx);
+            } else {
+                self.enter_video_fullscreen(&ctx);
+            }
+        }
+    }
+
+    fn set_cursor_hidden(&mut self, hidden: bool, ctx: &egui::Context) {
+        if self.video_cursor_hidden == hidden {
+            return;
+        }
+        self.video_cursor_hidden = hidden;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!hidden));
+    }
+
+    fn enter_video_fullscreen(&mut self, ctx: &egui::Context) {
+        self.video_fullscreen = true;
+        self.video_activity = Instant::now();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        ctx.request_repaint();
+    }
+
+    fn leave_video_fullscreen(&mut self, ctx: &egui::Context) {
+        self.video_fullscreen = false;
+        self.video_seek_preview = None;
+        self.set_cursor_hidden(false, ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.request_repaint();
+    }
+
+    fn fullscreen_player(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.leave_video_fullscreen(&ctx);
+            return;
+        }
+        let Some(player) = self.embedded.as_ref() else {
+            self.leave_video_fullscreen(&ctx);
+            return;
+        };
+        if player.is_finished() {
+            self.stop_video();
+            self.leave_video_fullscreen(&ctx);
+            return;
+        }
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+        let frame = self
+            .embedded
+            .as_mut()
+            .and_then(|player| player.frame(&ctx, rect.size(), ctx.pixels_per_point()));
+        if let Some(texture) = frame {
+            ui.painter().image(
+                texture,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        self.video_overlay(ui, rect, true);
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
 
     fn footer(&self, ui: &mut Ui) {
@@ -1093,28 +4583,104 @@ impl SeshatApp {
         });
     }
 
-    fn error_view(&mut self, ui: &mut Ui, message: &str) {
-        Frame::NONE
-            .fill(ui.visuals().faint_bg_color)
-            .corner_radius(14.0)
-            .inner_margin(Margin::symmetric(26, 45))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add(egui::Label::new(
-                        RichText::new("Could not load the archive")
-                            .size(24.0)
-                            .strong(),
-                    ));
-                    ui.add_space(8.0);
-                    ui.add(egui::Label::new(
-                        RichText::new(message).color(ui.visuals().weak_text_color()),
-                    ));
-                    ui.add_space(16.0);
-                    if ui.button("Retry").clicked() {
-                        self.reload(false);
-                    }
+    fn welcome_view(&mut self, ui: &mut Ui) {
+        let mut get_started = false;
+        let mut open_settings = false;
+
+        ui.add_space(28.0);
+        ui.vertical_centered(|ui| {
+            Frame::NONE
+                .fill(Color32::from_rgb(18, 18, 18))
+                .corner_radius(18.0)
+                .inner_margin(Margin::symmetric(34, 32))
+                .stroke(Stroke::new(1.0, Color32::from_white_alpha(18)))
+                .show(ui, |ui| {
+                    ui.set_width(700.0);
+                    ui.vertical_centered(|ui| {
+                        let (logo_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(86.0, 128.0),
+                            Sense::hover(),
+                        );
+                        self.draw_logo_full(ui, logo_rect);
+                        ui.add_space(12.0);
+                        ui.add(egui::Label::new(
+                            RichText::new("Welcome to Seshat Archive")
+                                .size(30.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        ));
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Seshat is a private, native library for your exported Patreon archive. \
+                                     It turns channel folders into a gallery, adds search and channel pages, \
+                                     and opens videos in your preferred player.",
+                                )
+                                .size(14.0)
+                                .color(Color32::from_white_alpha(205)),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Get started by downloading a creator into a new archive, or choose an \
+                                     existing archive folder from settings.",
+                                )
+                                .size(12.5)
+                                .color(Color32::from_white_alpha(165)),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(22.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Get Started")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(Color32::BLACK),
+                                )
+                                .fill(Color32::WHITE)
+                                .corner_radius(21.0)
+                                .min_size(Vec2::new(190.0, 42.0)),
+                            )
+                            .clicked()
+                        {
+                            get_started = true;
+                        }
+                        ui.add_space(9.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("I already have a Seshat archive")
+                                        .size(12.0)
+                                        .color(Color32::from_white_alpha(190)),
+                                )
+                                .fill(Color32::from_rgb(38, 38, 38))
+                                .corner_radius(15.0)
+                                .min_size(Vec2::new(280.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            open_settings = true;
+                        }
+                    });
                 });
-            });
+        });
+
+        if get_started {
+            self.download_open = true;
+            self.download_scroll_reset = true;
+            self.downloader_exe = downloader::find_downloader();
+            self.ffmpeg_exe = downloader::find_ffmpeg();
+        }
+        if open_settings {
+            self.settings_tab = SettingsTab::Library;
+            self.settings_open = true;
+        }
     }
 
     fn toast(&mut self, ctx: &egui::Context) {
@@ -1152,6 +4718,21 @@ impl SeshatApp {
 impl eframe::App for SeshatApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.settings_open
+            || self.download_open
+            || self.channel_settings.is_some()
+            || self.delete_channel.is_some()
+        {
+            if let Some(player) = self.embedded.as_ref() {
+                if !player.state().paused {
+                    player.set_paused(true);
+                }
+            }
+        }
+        if !self.startup_updates_started {
+            self.startup_updates_started = true;
+            self.enqueue_auto_updates(false);
+        }
         let physical_width = ctx.viewport_rect().width() * ctx.pixels_per_point();
         if (physical_width - self.last_physical_width).abs() > 64.0 {
             self.last_physical_width = physical_width;
@@ -1169,13 +4750,40 @@ impl eframe::App for SeshatApp {
         let theme = if self.dark { Theme::Dark } else { Theme::Light };
         let bg = ctx.style_of(theme).visuals.panel_fill;
 
+        if self.video_fullscreen
+            && (self.embedded.is_none() || !matches!(self.view, View::Watch(_)))
+        {
+            self.leave_video_fullscreen(&ctx);
+        }
+        if self.video_fullscreen {
+            self.fullscreen_player(ui);
+            return;
+        }
+
+        egui::Panel::top("seshat-titlebar")
+            .frame(Frame::NONE.fill(bg))
+            .show_separator_line(false)
+            .show(ui, |ui| self.titlebar(ui));
+
         egui::Panel::top("seshat-header")
-            .frame(Frame::NONE.fill(bg).inner_margin(Margin::symmetric(20, 9)))
+            .frame(Frame::NONE.fill(bg).inner_margin(Margin {
+                left: 20,
+                right: 20,
+                top: 2,
+                bottom: 8,
+            }))
             .show(ui, |ui| self.header(ui));
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(bg).inner_margin(Margin::symmetric(20, 14)))
             .show(ui, |ui| {
+                if self.settings_open
+                    || self.download_open
+                    || self.channel_settings.is_some()
+                    || self.delete_channel.is_some()
+                {
+                    return;
+                }
                 let key = self.view_key();
                 ScrollArea::vertical()
                     .id_salt(key)
@@ -1188,11 +4796,9 @@ impl eframe::App for SeshatApp {
                             ui.add_space(pad);
                             ui.vertical(|ui| {
                                 ui.set_width(available.min(max_width));
-                                if let Some(error) = self.error.clone() {
-                                    if self.catalog.channels.is_empty() {
-                                        self.error_view(ui, &error);
-                                        return;
-                                    }
+                                if self.catalog.channels.is_empty() {
+                                    self.welcome_view(ui);
+                                    return;
                                 }
                                 match self.view.clone() {
                                     View::Home => self.home(ui),
@@ -1205,7 +4811,14 @@ impl eframe::App for SeshatApp {
                     });
             });
 
+        self.poll_download_tasks(&ctx);
         self.toast(&ctx);
+        self.settings_modal(&ctx);
+        self.download_modal(&ctx);
+        self.channel_settings_modal(&ctx);
+        self.delete_channel_modal(&ctx);
+        self.tour_modal(&ctx);
+        resize_handles(ui);
     }
 }
 
@@ -1213,56 +4826,920 @@ impl eframe::App for SeshatApp {
 Painting helpers
 -------------------------------------------------------------------------- */
 
-fn paint_logo(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let scale = rect.width().min(rect.height()) / 64.0;
-    let center = rect.center();
-    let point =
-        |x: f32, y: f32| Pos2::new(center.x + (x - 32.0) * scale, center.y + (y - 32.0) * scale);
+fn load_logo_texture(ctx: &egui::Context, bytes: &[u8], name: &str) -> egui::TextureHandle {
+    let image = image::load_from_memory(bytes)
+        .expect("embedded Seshat logo should decode")
+        .to_rgba8();
+    let pixels = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    ctx.load_texture(name, pixels, egui::TextureOptions::LINEAR)
+}
 
-    let stroke = egui::epaint::PathStroke::new(7.0 * scale, color);
-    let curves = [
-        [
-            point(45.0, 18.0),
-            point(35.0, 12.0),
-            point(22.0, 15.0),
-            point(20.0, 24.0),
-        ],
-        [
-            point(20.0, 24.0),
-            point(18.0, 33.0),
-            point(30.0, 32.0),
-            point(38.0, 35.0),
-        ],
-        [
-            point(38.0, 35.0),
-            point(46.0, 38.0),
-            point(47.0, 48.0),
-            point(39.0, 51.0),
-        ],
-        [
-            point(39.0, 51.0),
-            point(31.0, 54.0),
-            point(22.0, 52.0),
-            point(18.0, 47.0),
-        ],
+fn paint_texture_fit(ui: &Ui, bounds: Rect, texture: &egui::TextureHandle) {
+    let texture_size = texture.resolution_vec2();
+    let scale = (bounds.width() / texture_size.x).min(bounds.height() / texture_size.y);
+    let size = texture_size * scale;
+    let destination = Rect::from_center_size(bounds.center(), size);
+    egui::Image::from_texture(texture).paint_at(ui, destination);
+}
+
+fn resize_handles(ui: &mut Ui) {
+    let viewport = ui.ctx().viewport_rect();
+    let edge = 5.0;
+    let corner = 10.0;
+    let left = viewport.left();
+    let top = viewport.top();
+    let right = viewport.right();
+    let bottom = viewport.bottom();
+
+    let handles = [
+        (
+            Rect::from_min_max(
+                Pos2::new(left + corner, top),
+                Pos2::new(right - corner, top + edge),
+            ),
+            egui::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+            "north",
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(left + corner, bottom - edge),
+                Pos2::new(right - corner, bottom),
+            ),
+            egui::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+            "south",
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(left, top + corner),
+                Pos2::new(left + edge, bottom - corner),
+            ),
+            egui::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+            "west",
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(right - edge, top + corner),
+                Pos2::new(right, bottom - corner),
+            ),
+            egui::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+            "east",
+        ),
+        (
+            Rect::from_min_max(Pos2::new(left, top), Pos2::new(left + corner, top + corner)),
+            egui::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+            "north-west",
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(right - corner, top),
+                Pos2::new(right, top + corner),
+            ),
+            egui::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+            "north-east",
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(left, bottom - corner),
+                Pos2::new(left + corner, bottom),
+            ),
+            egui::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+            "south-west",
+        ),
+        (
+            Rect::from_min_max(
+                Pos2::new(right - corner, bottom - corner),
+                Pos2::new(right, bottom),
+            ),
+            egui::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+            "south-east",
+        ),
     ];
-    for points in curves {
-        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-            points,
-            false,
-            Color32::TRANSPARENT,
-            stroke.clone(),
-        ));
+
+    for (rect, direction, cursor, name) in handles {
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with(("resize-handle", name)),
+            Sense::drag(),
+        );
+        if response.drag_started() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(cursor);
+        }
     }
-    for joint in [
-        point(20.0, 24.0),
-        point(38.0, 35.0),
-        point(39.0, 51.0),
-        point(45.0, 18.0),
-        point(18.0, 47.0),
-    ] {
-        painter.circle_filled(joint, 3.5 * scale, color);
+}
+
+fn channel_posts_url(value: &str) -> String {
+    let trimmed = value.trim().trim_end_matches('/');
+    if trimmed.contains('?') || trimmed.ends_with("/posts") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/posts")
     }
+}
+
+fn is_patreon_url(value: &str) -> bool {
+    let lower = value.trim().to_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && lower.contains("patreon.com/")
+}
+
+fn friendly_download_error(error: String) -> String {
+    let lower = error.to_lowercase();
+    if lower.contains("not logged in") || (lower.contains("login") && lower.contains("error")) {
+        "Patreon sign-in is required. Open Download > Setup & tools > Sign in to Patreon, then close the Chrome window.".to_owned()
+    } else if lower.contains("background chrome") || lower.contains("browser profile") {
+        "Could not start the background Patreon browser. Close any Chrome windows opened for Patreon sign-in, then try again.".to_owned()
+    } else {
+        error
+    }
+}
+
+fn format_eta(progress: f32, started: Instant) -> Option<String> {
+    let progress = progress.clamp(0.0, 1.0);
+    if progress < 0.02 {
+        return None;
+    }
+    let elapsed = started.elapsed().as_secs_f32();
+    if elapsed < 1.0 {
+        return None;
+    }
+    let remaining = (elapsed / progress - elapsed).max(0.0).round() as u64;
+    Some(if remaining < 60 {
+        format!("{remaining}s left")
+    } else if remaining < 3600 {
+        format!("{}m {:02}s left", remaining / 60, remaining % 60)
+    } else {
+        format!("{}h {:02}m left", remaining / 3600, (remaining % 3600) / 60)
+    })
+}
+
+fn thin_progress_bar(ui: &mut Ui, progress: f32, label: &str, eta: Option<&str>) {
+    let progress = progress.clamp(0.0, 1.0);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(label)
+                    .size(10.5)
+                    .color(ui.visuals().weak_text_color()),
+            )
+            .truncate(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut status = format!("{:.0}%", progress * 100.0);
+            if let Some(eta) = eta {
+                status.push_str("  ·  ");
+                status.push_str(eta);
+            }
+            ui.add(egui::Label::new(
+                RichText::new(status)
+                    .size(10.5)
+                    .color(ui.visuals().weak_text_color()),
+            ));
+        });
+    });
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
+    let track = Rect::from_min_size(rect.min, Vec2::new(width, 3.0));
+    ui.painter().rect_filled(
+        track,
+        1.5,
+        if ui.visuals().dark_mode {
+            Color32::from_white_alpha(28)
+        } else {
+            Color32::from_black_alpha(24)
+        },
+    );
+    let fill = Rect::from_min_size(track.min, Vec2::new(width * progress, 3.0));
+    ui.painter().rect_filled(
+        fill,
+        1.5,
+        if ui.visuals().dark_mode {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(24, 24, 24)
+        },
+    );
+    ui.add_space(3.0);
+}
+
+fn note_box(ui: &mut Ui, visuals: &egui::Visuals, text: &str) {
+    let dark = visuals.dark_mode;
+    let fill = if dark {
+        Color32::from_rgb(33, 30, 24)
+    } else {
+        Color32::from_rgb(252, 247, 234)
+    };
+    let color = if dark {
+        Color32::from_rgb(224, 211, 180)
+    } else {
+        Color32::from_rgb(94, 73, 27)
+    };
+    Frame::NONE
+        .fill(fill)
+        .corner_radius(9.0)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text).size(11.5).color(color)).wrap());
+        });
+}
+
+fn download_hero(
+    ui: &mut Ui,
+    installed: bool,
+    github_mark: &egui::TextureHandle,
+    open_github: &mut bool,
+) {
+    Frame::NONE
+        .fill(Color32::from_rgb(22, 22, 22))
+        .corner_radius(13.0)
+        .inner_margin(Margin::symmetric(18, 15))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::new(52.0, 52.0), Sense::hover());
+                let painter = ui.painter();
+                painter.circle_filled(icon_rect.center(), 26.0, Color32::from_white_alpha(18));
+                let stroke = Stroke::new(1.7, Color32::WHITE);
+                let center = icon_rect.center();
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x, center.y - 11.0),
+                        Pos2::new(center.x, center.y + 4.0),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x - 5.5, center.y - 1.0),
+                        Pos2::new(center.x, center.y + 4.5),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + 5.5, center.y - 1.0),
+                        Pos2::new(center.x, center.y + 4.5),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x - 8.0, center.y + 9.0),
+                        Pos2::new(center.x + 8.0, center.y + 9.0),
+                    ],
+                    stroke,
+                );
+
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(egui::Label::new(
+                        RichText::new("PatreonDownloader")
+                            .size(21.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    ));
+                    ui.add(egui::Label::new(
+                        RichText::new("by AlexCSDev · MIT license")
+                            .size(11.0)
+                            .color(Color32::from_white_alpha(165)),
+                    ));
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if github_button(ui, github_mark)
+                        .on_hover_text("Open AlexCSDev/PatreonDownloader on GitHub")
+                        .clicked()
+                    {
+                        *open_github = true;
+                    }
+                    Frame::NONE
+                        .fill(if installed {
+                            Color32::from_rgba_unmultiplied(90, 170, 110, 36)
+                        } else {
+                            Color32::from_white_alpha(16)
+                        })
+                        .corner_radius(999.0)
+                        .inner_margin(Margin::symmetric(11, 5))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(
+                                RichText::new(if installed {
+                                    "Installed"
+                                } else {
+                                    "Not installed"
+                                })
+                                .size(11.0)
+                                .strong()
+                                .color(if installed {
+                                    Color32::from_rgb(135, 214, 154)
+                                } else {
+                                    Color32::from_white_alpha(190)
+                                }),
+                            ));
+                        });
+                });
+            });
+        });
+}
+
+fn refresh_button(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().circle_filled(
+            rect.center(),
+            17.0,
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(30, 30, 30)
+            } else {
+                Color32::from_rgb(241, 241, 241)
+            },
+        );
+    }
+    let color = if hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let center = rect.center();
+    let radius = 7.0;
+    let start = 300_f32.to_radians();
+    let end = 600_f32.to_radians();
+    let segments = 36;
+    let mut arc = Vec::with_capacity(segments + 1);
+    for index in 0..=segments {
+        let angle = start + (end - start) * index as f32 / segments as f32;
+        arc.push(center + Vec2::new(angle.cos(), angle.sin()) * radius);
+    }
+    ui.painter().add(Shape::line(arc, Stroke::new(1.6, color)));
+    let direction = Vec2::new(-end.sin(), end.cos());
+    let end_point = center + Vec2::new(end.cos(), end.sin()) * radius;
+    let perpendicular = Vec2::new(-direction.y, direction.x);
+    ui.painter().add(Shape::convex_polygon(
+        vec![
+            end_point + direction * 4.6,
+            end_point + perpendicular * 3.1,
+            end_point - perpendicular * 3.1,
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn plus_button(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
+    let hovered = response.hovered();
+    let dark = ui.visuals().dark_mode;
+    if hovered {
+        ui.painter().circle_filled(
+            rect.center(),
+            17.0,
+            if dark {
+                Color32::from_rgb(30, 30, 30)
+            } else {
+                Color32::from_rgb(241, 241, 241)
+            },
+        );
+    }
+    let color = if hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let center = rect.center();
+    let stroke = Stroke::new(1.5, color);
+    ui.painter().line_segment(
+        [center + Vec2::new(-6.0, 0.0), center + Vec2::new(6.0, 0.0)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [center + Vec2::new(0.0, -6.0), center + Vec2::new(0.0, 6.0)],
+        stroke,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn github_button(ui: &mut Ui, mark: &egui::TextureHandle) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().circle_filled(
+            rect.center(),
+            15.0,
+            if ui.visuals().dark_mode {
+                Color32::from_white_alpha(20)
+            } else {
+                Color32::from_black_alpha(16)
+            },
+        );
+    }
+    let tint = if hovered {
+        Color32::WHITE
+    } else {
+        Color32::from_white_alpha(190)
+    };
+    let destination = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+    egui::Image::from_texture(mark)
+        .tint(tint)
+        .paint_at(ui, destination);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn cog_button(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().circle_filled(
+            rect.center(),
+            13.0,
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(46, 46, 46)
+            } else {
+                Color32::from_rgb(226, 226, 226)
+            },
+        );
+    }
+    let color = if hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let center = rect.center();
+    ui.painter()
+        .circle_stroke(center, 5.2, Stroke::new(1.4, color));
+    ui.painter()
+        .circle_stroke(center, 2.0, Stroke::new(1.2, color));
+    for index in 0..8 {
+        let angle = index as f32 * std::f32::consts::TAU / 8.0;
+        let direction = Vec2::new(angle.cos(), angle.sin());
+        ui.painter().line_segment(
+            [center + direction * 6.4, center + direction * 8.6],
+            Stroke::new(1.4, color),
+        );
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn settings_button(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
+    let hovered = response.hovered();
+    let background = if ui.visuals().dark_mode {
+        Color32::from_rgb(30, 30, 30)
+    } else {
+        Color32::from_rgb(241, 241, 241)
+    };
+    if hovered {
+        ui.painter().circle_filled(rect.center(), 17.0, background);
+    }
+    let color = if hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let center = rect.center();
+    for (offset, knob) in [(-6.0, 2.5), (0.0, -2.5), (6.0, 1.0)] {
+        ui.painter().line_segment(
+            [
+                Pos2::new(center.x - 7.0, center.y + offset),
+                Pos2::new(center.x + 7.0, center.y + offset),
+            ],
+            Stroke::new(1.3, color),
+        );
+        ui.painter()
+            .circle_filled(Pos2::new(center.x + knob, center.y + offset), 2.3, color);
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+#[derive(Clone, Copy)]
+enum PlayerButton {
+    Play,
+    Pause,
+    Volume,
+    Muted,
+    Captions,
+    Fullscreen,
+    ExitFullscreen,
+}
+
+fn format_time(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    if total >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            total / 3600,
+            (total % 3600) / 60,
+            total % 60
+        )
+    } else {
+        format!("{}:{:02}", total / 60, total % 60)
+    }
+}
+
+fn overlay_button(
+    ui: &Ui,
+    rect: Rect,
+    id_salt: &str,
+    icon: PlayerButton,
+    alpha: f32,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let response = ui.interact(rect, ui.scope_id().with(id_salt), Sense::click());
+    let hovered = response.hovered();
+    if hovered || active {
+        ui.painter().circle_filled(
+            rect.center(),
+            rect.width() * 0.5,
+            Color32::from_white_alpha(((if active { 36.0 } else { 22.0 }) * alpha) as u8),
+        );
+    }
+    let color =
+        Color32::from_white_alpha(((if hovered || active { 245.0 } else { 190.0 }) * alpha) as u8);
+    paint_player_icon(ui.painter(), rect.center(), icon, color);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(tooltip)
+}
+
+fn paint_player_icon(painter: &egui::Painter, center: Pos2, icon: PlayerButton, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    match icon {
+        PlayerButton::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(-4.5, -7.0),
+                    center + Vec2::new(7.0, 0.0),
+                    center + Vec2::new(-4.5, 7.0),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        PlayerButton::Pause => {
+            for offset in [-4.0, 4.0] {
+                painter.rect_filled(
+                    Rect::from_center_size(center + Vec2::new(offset, 0.0), Vec2::new(3.2, 14.0)),
+                    1.0,
+                    color,
+                );
+            }
+        }
+        PlayerButton::Volume | PlayerButton::Muted => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(-9.0, -3.0),
+                    center + Vec2::new(-4.0, -3.0),
+                    center + Vec2::new(1.5, -7.5),
+                    center + Vec2::new(1.5, 7.5),
+                    center + Vec2::new(-4.0, 3.0),
+                    center + Vec2::new(-9.0, 3.0),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            if matches!(icon, PlayerButton::Muted) {
+                painter.line_segment(
+                    [center + Vec2::new(5.0, -4.0), center + Vec2::new(11.0, 4.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [center + Vec2::new(11.0, -4.0), center + Vec2::new(5.0, 4.0)],
+                    stroke,
+                );
+            } else {
+                for radius in [5.0_f32, 8.0] {
+                    for step in 0..5 {
+                        let start = -0.7 + 1.4 * (step as f32 / 5.0);
+                        let end = -0.7 + 1.4 * ((step + 1) as f32 / 5.0);
+                        painter.line_segment(
+                            [
+                                center
+                                    + Vec2::new(1.5 + radius * start.cos(), radius * start.sin()),
+                                center + Vec2::new(1.5 + radius * end.cos(), radius * end.sin()),
+                            ],
+                            Stroke::new(1.3, color),
+                        );
+                    }
+                }
+            }
+        }
+        PlayerButton::Captions => {
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "CC",
+                FontId::proportional(12.0),
+                color,
+            );
+        }
+        PlayerButton::Fullscreen => {
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = center + Vec2::new(sx * 7.5, sy * 7.5);
+                painter.line_segment([corner, corner - Vec2::new(sx * 5.0, 0.0)], stroke);
+                painter.line_segment([corner, corner - Vec2::new(0.0, sy * 5.0)], stroke);
+            }
+        }
+        PlayerButton::ExitFullscreen => {
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = center + Vec2::new(sx * 3.0, sy * 3.0);
+                painter.line_segment([corner, corner + Vec2::new(sx * 5.5, 0.0)], stroke);
+                painter.line_segment([corner, corner + Vec2::new(0.0, sy * 5.5)], stroke);
+            }
+        }
+    }
+}
+
+fn sign_out_button(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(112.0, 30.0), Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered {
+        Color32::from_rgb(239, 68, 68)
+    } else {
+        Color32::from_rgb(220, 38, 38)
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    let color = Color32::WHITE;
+    let icon = Pos2::new(rect.left() + 16.0, rect.center().y);
+    let stroke = Stroke::new(2.0, color);
+    ui.painter().line_segment(
+        [icon + Vec2::new(-3.5, -3.5), icon + Vec2::new(3.5, 3.5)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [icon + Vec2::new(3.5, -3.5), icon + Vec2::new(-3.5, 3.5)],
+        stroke,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Sign Out",
+        FontId::proportional(13.0),
+        color,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text("Remove the saved Patreon session")
+}
+
+fn signed_in_badge(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(120.0, 30.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 8.0, Color32::from_rgb(34, 197, 94));
+    let check = Pos2::new(rect.left() + 15.0, rect.center().y);
+    let stroke = Stroke::new(2.4, Color32::BLACK);
+    ui.painter()
+        .line_segment([check, check + Vec2::new(4.0, 5.0)], stroke);
+    ui.painter().line_segment(
+        [check + Vec2::new(4.0, 5.0), check + Vec2::new(12.0, -5.0)],
+        stroke,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "Signed In!",
+        FontId::proportional(13.0),
+        Color32::BLACK,
+    );
+    response.on_hover_text("Patreon session saved")
+}
+
+fn modal_close_button(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().circle_filled(
+            rect.center(),
+            13.0,
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(42, 42, 42)
+            } else {
+                Color32::from_rgb(230, 230, 230)
+            },
+        );
+    }
+    let color = if hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let center = rect.center();
+    let stroke = Stroke::new(1.5, color);
+    ui.painter().line_segment(
+        [
+            Pos2::new(center.x - 4.5, center.y - 4.5),
+            Pos2::new(center.x + 4.5, center.y + 4.5),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(center.x + 4.5, center.y - 4.5),
+            Pos2::new(center.x - 4.5, center.y + 4.5),
+        ],
+        stroke,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn theme_button(ui: &mut Ui, dark: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
+    let hovered = response.hovered();
+    let hover_background = if dark {
+        Color32::from_rgb(30, 30, 30)
+    } else {
+        Color32::from_rgb(241, 241, 241)
+    };
+    if hovered {
+        ui.painter()
+            .circle_filled(rect.center(), 17.0, hover_background);
+    }
+    let color = if hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let center = rect.center();
+    if dark {
+        // Sun: the action switches to light mode.
+        ui.painter()
+            .circle_stroke(center, 5.0, Stroke::new(1.4, color));
+        for index in 0..8 {
+            let angle = index as f32 * std::f32::consts::TAU / 8.0;
+            let direction = Vec2::new(angle.cos(), angle.sin());
+            ui.painter().line_segment(
+                [center + direction * 8.0, center + direction * 11.0],
+                Stroke::new(1.4, color),
+            );
+        }
+    } else {
+        // Crescent: the action switches to dark mode.
+        let background = if hovered {
+            hover_background
+        } else {
+            ui.visuals().panel_fill
+        };
+        ui.painter().circle_filled(center, 7.5, color);
+        ui.painter()
+            .circle_filled(center + Vec2::new(3.2, -2.2), 7.0, background);
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+#[derive(Clone, Copy)]
+enum TitleButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn window_button(ui: &mut Ui, rect: Rect, button: TitleButton, id_salt: &str) -> egui::Response {
+    let response = ui.interact(rect, ui.scope_id().with(id_salt), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        let background = if ui.visuals().dark_mode {
+            Color32::from_white_alpha(16)
+        } else {
+            Color32::from_black_alpha(14)
+        };
+        ui.painter().rect_filled(rect, 0.0, background);
+    }
+    let color = if hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let stroke = Stroke::new(1.4, color);
+    let center = rect.center();
+    match button {
+        TitleButton::Minimize => {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(center.x - 5.0, center.y),
+                    Pos2::new(center.x + 5.0, center.y),
+                ],
+                stroke,
+            );
+        }
+        TitleButton::Maximize => {
+            ui.painter().rect_stroke(
+                Rect::from_center_size(center, Vec2::new(10.0, 10.0)),
+                0.0,
+                stroke,
+                StrokeKind::Inside,
+            );
+        }
+        TitleButton::Restore => {
+            let back = Rect::from_center_size(center + Vec2::new(2.0, 2.0), Vec2::new(8.0, 8.0));
+            let front = Rect::from_center_size(center + Vec2::new(-2.0, -2.0), Vec2::new(8.0, 8.0));
+            ui.painter()
+                .rect_stroke(back, 0.0, stroke, StrokeKind::Inside);
+            ui.painter()
+                .rect_stroke(front, 0.0, stroke, StrokeKind::Inside);
+        }
+        TitleButton::Close => {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(center.x - 4.5, center.y - 4.5),
+                    Pos2::new(center.x + 4.5, center.y + 4.5),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    Pos2::new(center.x + 4.5, center.y - 4.5),
+                    Pos2::new(center.x - 4.5, center.y + 4.5),
+                ],
+                stroke,
+            );
+        }
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn filter_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    let galley = ui.ctx().fonts_mut(|fonts| {
+        fonts.layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::WHITE)
+    });
+    let text_size = galley.size();
+    let width = text_size.x + 22.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let hovered = response.hovered();
+    let dark = ui.visuals().dark_mode;
+    let background = if selected {
+        if dark {
+            Color32::from_rgb(58, 58, 58)
+        } else {
+            Color32::from_rgb(218, 218, 218)
+        }
+    } else if hovered {
+        if dark {
+            Color32::from_rgb(38, 38, 38)
+        } else {
+            Color32::from_rgb(236, 236, 236)
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
+    if background != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 16.0, background);
+    }
+    let text_color = if selected || hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    ui.painter().galley_with_override_text_color(
+        Pos2::new(rect.left() + 11.0, rect.center().y - text_size.y * 0.5),
+        galley,
+        text_color,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
 }
 
 fn nav_tab(
@@ -1272,7 +5749,11 @@ fn nav_tab(
     avatar: Option<&ImageSource>,
 ) -> egui::Response {
     let avatar_space = if avatar.is_some() { 25.0 } else { 0.0 };
-    let width = (label.chars().count() as f32 * 7.2 + avatar_space + 26.0).max(54.0);
+    let galley = ui.ctx().fonts_mut(|fonts| {
+        fonts.layout_no_wrap(label.to_owned(), FontId::proportional(13.5), Color32::WHITE)
+    });
+    let text_size = galley.size();
+    let width = text_size.x + avatar_space + 26.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
     let hovered = response.hovered();
     let dark = ui.visuals().dark_mode;
@@ -1315,11 +5796,9 @@ fn nav_tab(
             .paint_at(ui, avatar_rect);
         x += 25.0;
     }
-    ui.painter().text(
-        Pos2::new(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.5),
+    ui.painter().galley_with_override_text_color(
+        Pos2::new(x, rect.center().y - text_size.y * 0.5),
+        galley,
         text_color,
     );
 
@@ -1334,6 +5813,26 @@ fn paint_image(ui: &Ui, rect: Rect, source: &ImageSource, radius: f32) {
         .fit_to_exact_size(rect.size())
         .corner_radius(radius)
         .paint_at(ui, rect);
+}
+
+fn paint_banner(ui: &Ui, rect: Rect, channel: &Channel, radius: f32) {
+    ui.painter()
+        .rect_filled(rect, radius, fallback_color(&channel.id));
+    if let Some(fill) = &channel.banner_fill {
+        paint_image(ui, rect, fill, radius);
+    }
+    if let Some(source) = &channel.banner {
+        let (source_width, source_height) = channel.banner_size.unwrap_or((16, 9));
+        let source_width = source_width.max(1) as f32;
+        let source_height = source_height.max(1) as f32;
+        let scale = (rect.width() / source_width).min(rect.height() / source_height);
+        let size = Vec2::new(
+            (source_width * scale).max(1.0),
+            (source_height * scale).max(1.0),
+        );
+        let destination = Rect::from_center_size(rect.center(), size);
+        paint_image(ui, destination, source, radius.min(size.y * 0.5));
+    }
 }
 
 fn paint_avatar(ui: &Ui, rect: Rect, channel: &Channel) {
@@ -1474,21 +5973,248 @@ fn paint_episode(painter: &egui::Painter, rect: Rect, text: &str) {
     );
 }
 
-fn paint_thumb(ui: &Ui, rect: Rect, post: &Post) {
-    let painter = ui.painter();
-    painter.rect_filled(rect, 12.0, fallback_color(&post.id));
-    if let Some(source) = &post.thumb {
-        paint_image(ui, rect, source, 12.0);
+fn paint_thumb(ui: &Ui, rect: Rect, post: &Post, channel: Option<&Channel>) {
+    if post.kind == PostKind::Text {
+        paint_text_thumb(ui, rect, post, channel, 12.0);
+    } else {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 12.0, fallback_color(&post.id));
+        if let Some(source) = &post.thumb {
+            paint_image(ui, rect, source, 12.0);
+        }
     }
     paint_episode(ui.painter(), rect, &post.episode_label);
     paint_badge(ui.painter(), rect, &post.badge());
 }
 
-fn paint_mini_thumb(ui: &Ui, rect: Rect, post: &Post) {
-    ui.painter()
-        .rect_filled(rect, 8.0, fallback_color(&post.id));
-    if let Some(source) = &post.thumb {
-        paint_image(ui, rect, source, 8.0);
+fn paint_mini_thumb(ui: &Ui, rect: Rect, post: &Post, channel: Option<&Channel>) {
+    if post.kind == PostKind::Text {
+        paint_text_thumb(ui, rect, post, channel, 8.0);
+    } else {
+        ui.painter()
+            .rect_filled(rect, 8.0, fallback_color(&post.id));
+        if let Some(source) = &post.thumb {
+            paint_image(ui, rect, source, 8.0);
+        }
+    }
+}
+
+fn paint_text_thumb(ui: &Ui, rect: Rect, post: &Post, channel: Option<&Channel>, radius: f32) {
+    let painter = ui.painter_at(rect.shrink(0.5));
+    let dark = ui.visuals().dark_mode;
+    let background = if dark {
+        Color32::from_rgb(15, 15, 15)
+    } else {
+        Color32::from_rgb(246, 246, 246)
+    };
+    painter.rect_filled(rect, radius, background);
+
+    let line = if dark {
+        Color32::from_white_alpha(8)
+    } else {
+        Color32::from_black_alpha(10)
+    };
+    let soft = if dark {
+        Color32::from_white_alpha(11)
+    } else {
+        Color32::from_black_alpha(13)
+    };
+    let strong = if dark {
+        Color32::from_white_alpha(90)
+    } else {
+        Color32::from_black_alpha(90)
+    };
+    let text_primary = if dark {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(20, 20, 20)
+    };
+    let text_soft = if dark {
+        Color32::from_white_alpha(205)
+    } else {
+        Color32::from_black_alpha(190)
+    };
+    let text_faint = if dark {
+        Color32::from_white_alpha(135)
+    } else {
+        Color32::from_black_alpha(140)
+    };
+
+    let grid = (rect.width() / 10.0).clamp(22.0, 40.0);
+    let mut x = rect.left();
+    while x <= rect.right() {
+        painter.line_segment(
+            [
+                Pos2::new(x, rect.top() + 2.0),
+                Pos2::new(x, rect.bottom() - 2.0),
+            ],
+            Stroke::new(1.0, line),
+        );
+        x += grid;
+    }
+    let mut y = rect.top();
+    while y <= rect.bottom() {
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 2.0, y),
+                Pos2::new(rect.right() - 2.0, y),
+            ],
+            Stroke::new(1.0, line),
+        );
+        y += grid;
+    }
+
+    let ring_center = Pos2::new(
+        rect.left() + rect.width() * 0.18,
+        rect.center().y + rect.height() * 0.08,
+    );
+    for index in 1..=4 {
+        painter.circle_stroke(
+            ring_center,
+            rect.height() * (0.12 + index as f32 * 0.13),
+            Stroke::new(1.0, soft),
+        );
+    }
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() - 12.0, rect.bottom() + 4.0),
+            Pos2::new(rect.left() + rect.width() * 0.9, rect.top() - 4.0),
+        ],
+        Stroke::new(1.0, soft),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() - 4.0, rect.bottom() + 18.0),
+            Pos2::new(rect.left() + rect.width() * 0.96, rect.top() + 8.0),
+        ],
+        Stroke::new(1.0, line),
+    );
+
+    let star_center = Pos2::new(
+        rect.right() - rect.width() * 0.18,
+        rect.top() + rect.height() * 0.34,
+    );
+    let outer = (rect.height() * 0.22).clamp(10.0, 38.0);
+    let mut points = Vec::with_capacity(16);
+    for index in 0..16 {
+        let point_radius = if index % 2 == 0 { outer } else { outer * 0.42 };
+        let angle = -std::f32::consts::FRAC_PI_2 + index as f32 * std::f32::consts::PI / 8.0;
+        points.push(star_center + Vec2::new(angle.cos(), angle.sin()) * point_radius);
+    }
+    painter.add(Shape::closed_line(points, Stroke::new(1.0, strong)));
+
+    let pad = (rect.width() * 0.055).clamp(9.0, 24.0);
+    let label = channel
+        .map(|channel| format!("{} / ARCHIVE", channel.name.to_uppercase()))
+        .unwrap_or_else(|| "SESHAT ARCHIVE".to_owned());
+    let text_width = (rect.width() * 0.66).max(60.0);
+    let small = rect.height() < 105.0;
+
+    if small {
+        let galley = ui.ctx().fonts_mut(|fonts| {
+            fonts.layout(
+                truncate(&post.title, 30),
+                FontId::proportional(9.5),
+                text_soft,
+                (rect.width() - pad * 2.0).max(40.0),
+            )
+        });
+        ui.painter().galley_with_override_text_color(
+            Pos2::new(rect.left() + pad, rect.bottom() - pad - galley.size().y),
+            galley,
+            text_soft,
+        );
+        return;
+    }
+
+    let label_galley = ui.ctx().fonts_mut(|fonts| {
+        fonts.layout(
+            truncate(&label, 44),
+            FontId::proportional(8.5),
+            text_faint,
+            text_width,
+        )
+    });
+    painter.galley_with_override_text_color(
+        Pos2::new(rect.left() + pad, rect.top() + pad),
+        label_galley.clone(),
+        text_faint,
+    );
+
+    let title_galley = ui.ctx().fonts_mut(|fonts| {
+        fonts.layout(
+            truncate(&post.title, 70),
+            FontId::proportional((rect.width() * 0.075).clamp(14.0, 24.0)),
+            text_primary,
+            text_width,
+        )
+    });
+    let excerpt_text = {
+        let paragraph = first_paragraph(&post.description);
+        if paragraph.is_empty() {
+            post.title.clone()
+        } else {
+            paragraph
+        }
+    };
+    let excerpt_chars = if rect.height() > 150.0 { 110 } else { 70 };
+    let excerpt_galley = ui.ctx().fonts_mut(|fonts| {
+        fonts.layout(
+            truncate(&excerpt_text, excerpt_chars),
+            FontId::proportional(10.5),
+            text_soft,
+            text_width,
+        )
+    });
+    let footer_galley = ui.ctx().fonts_mut(|fonts| {
+        fonts.layout(
+            "S E S H A T   A R C H I V E".to_owned(),
+            FontId::proportional(7.5),
+            text_faint,
+            text_width,
+        )
+    });
+
+    let gap = 6.0;
+    let title_h = title_galley.size().y;
+    let excerpt_h = excerpt_galley.size().y;
+    let footer_h = footer_galley.size().y;
+    let space = rect.height() - pad * 2.0 - label_galley.size().y - gap;
+    let mut bottom = rect.bottom() - pad;
+    let fit_all = title_h + excerpt_h + footer_h + gap * 2.0 <= space;
+    if fit_all {
+        painter.galley_with_override_text_color(
+            Pos2::new(rect.left() + pad, bottom - footer_h),
+            footer_galley,
+            text_faint,
+        );
+        bottom -= footer_h + gap;
+        painter.galley_with_override_text_color(
+            Pos2::new(rect.left() + pad, bottom - excerpt_h),
+            excerpt_galley,
+            text_soft,
+        );
+        bottom -= excerpt_h + gap;
+    } else if title_h + excerpt_h <= space {
+        painter.galley_with_override_text_color(
+            Pos2::new(rect.left() + pad, bottom - excerpt_h),
+            excerpt_galley,
+            text_soft,
+        );
+        bottom -= excerpt_h + gap;
+    }
+    let title_pos = Pos2::new(rect.left() + pad, bottom - title_h);
+    if title_pos.y > rect.top() + pad + label_galley.size().y {
+        painter.galley_with_override_text_color(title_pos, title_galley, text_primary);
+    } else {
+        painter.galley_with_override_text_color(
+            Pos2::new(
+                rect.left() + pad,
+                rect.bottom() - pad - title_galley.size().y,
+            ),
+            title_galley,
+            text_primary,
+        );
     }
 }
 
@@ -1498,7 +6224,7 @@ Cards
 
 fn post_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) -> bool {
     let image_height = (width * 9.0 / 16.0).round();
-    let height = image_height + 82.0;
+    let height = image_height + 67.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -1513,41 +6239,36 @@ fn post_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) ->
         .rect_filled(rect, 14.0, child.visuals().faint_bg_color);
 
     let (thumb_rect, _) = child.allocate_exact_size(Vec2::new(width, image_height), Sense::hover());
-    paint_thumb(&child, thumb_rect, post);
+    paint_thumb(&child, thumb_rect, post, channel);
 
+    child.add_space(8.0);
     child.allocate_ui_with_layout(
-        Vec2::new(width, 82.0),
-        Layout::left_to_right(Align::Center),
+        Vec2::new(width, 51.0),
+        Layout::left_to_right(Align::Min),
         |ui| {
-            ui.add_space(14.0);
             if let Some(channel) = channel {
                 let (avatar_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::hover());
                 paint_avatar(ui, avatar_rect, channel);
             }
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
-                ui.set_max_width(width - 70.0);
-                ui.add(egui::Label::new(
-                    RichText::new(&post.title).size(14.0).strong(),
-                ).wrap());
-                if let Some(channel) = channel {
-                    ui.add(egui::Label::new(
-                        RichText::new(&channel.name)
+                ui.set_max_width(width - 54.0);
+                ui.add(egui::Label::new(RichText::new(&post.title).size(14.0).strong()).wrap());
+                let meta = if let Some(channel) = channel {
+                    format!("{}  |  {}", channel.name, date_label(&post.published_at))
+                } else {
+                    date_label(&post.published_at)
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(meta)
                             .size(11.5)
                             .color(ui.visuals().weak_text_color()),
-                    ));
-                }
-                ui.add(egui::Label::new(
-                    RichText::new(format!(
-                        "{} comments · {}",
-                        format_count(post.comment_count),
-                        date_label(&post.published_at)
-                    ))
-                    .size(10.5)
-                    .color(ui.visuals().weak_text_color()),
-                ));
+                    )
+                    .truncate(),
+                );
             });
         },
     );
@@ -1579,8 +6300,8 @@ fn channel_card(ui: &mut Ui, channel: &Channel, latest: &[Post], width: f32) -> 
     let banner = Rect::from_min_size(rect.min, Vec2::new(width, 104.0));
     painter.rect_filled(banner, 15.0, fallback_color(&channel.id));
     let banner_painter = ui.painter_at(banner);
-    if let Some(source) = &channel.banner {
-        paint_image(ui, banner, source, 15.0);
+    if channel.banner.is_some() {
+        paint_banner(ui, banner, channel, 15.0);
         banner_painter.rect_filled(banner, 15.0, Color32::from_black_alpha(70));
     } else {
         banner_painter.circle_filled(
@@ -1640,7 +6361,7 @@ fn channel_card(ui: &mut Ui, channel: &Channel, latest: &[Post], width: f32) -> 
                 Pos2::new(rect.left() + 18.0 + index as f32 * (thumb_width + 5.0), top),
                 Vec2::new(thumb_width, thumb_height),
             );
-            paint_mini_thumb(ui, thumb, post);
+            paint_mini_thumb(ui, thumb, post, Some(channel));
         }
     }
 
@@ -1678,7 +6399,7 @@ fn side_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) ->
     painter.rect_filled(rect, 10.0, ui.visuals().faint_bg_color);
 
     let thumb_rect = Rect::from_min_size(rect.min + Vec2::new(5.0, 5.0), Vec2::new(136.0, 72.0));
-    paint_thumb(ui, thumb_rect, post);
+    paint_thumb(ui, thumb_rect, post, channel);
 
     let text_x = thumb_rect.right() + 10.0;
     ui.painter().text(
@@ -1700,11 +6421,7 @@ fn side_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) ->
     ui.painter().text(
         Pos2::new(text_x, rect.top() + 51.0),
         Align2::LEFT_TOP,
-        format!(
-            "{} comments · {}",
-            format_count(post.comment_count),
-            date_label(&post.published_at)
-        ),
+        date_label(&post.published_at),
         FontId::proportional(10.5),
         ui.visuals().weak_text_color(),
     );

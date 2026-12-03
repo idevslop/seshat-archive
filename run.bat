@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-if not exist "target\release\seshat-native.exe" (
+if not exist "target\release\SeshatArchive.exe" (
   echo Building Seshat Archive...
   cargo build --release
   if errorlevel 1 (
@@ -11,4 +11,4 @@ if not exist "target\release\seshat-native.exe" (
   )
 )
 
-start "" "target\release\seshat-native.exe"
+start "" "target\release\SeshatArchive.exe"

@@ -1,0 +1,13 @@
+IDEVSLOP/OS — BRANDING ICON EXPORT
+AUTO-GENERATED FROM THE ARCHIVE
+OBJECTS: 2
+
+Seshat Archive
+  SOURCE: https://github.com/idevslop
+  SYMBOL: symbols/seshat-archive.png
+  TILE:   tiles/seshat-archive.png
+
+idevslop.github.io
+  SOURCE: https://github.com/idevslop/idevslop.github.io
+  SYMBOL: symbols/idevslop-github-io.png
+  TILE:   tiles/idevslop-github-io.png
