@@ -12,7 +12,7 @@ path = "src/main.rs"
 winres = "0.1"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "links", "default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", features = ["all_loaders"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 rfd = "0.18"

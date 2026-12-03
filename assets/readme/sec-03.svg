@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="108" viewBox="0 0 1200 108" role="img" aria-label="PLAYBACK">
-  <rect width="1200" height="108" fill="#0b0b0b"/>
-  <rect x="48" y="30" width="48" height="48" rx="4" fill="none" stroke="#3a3a3a"/>
-  <text x="72" y="62" fill="#bdbdbd" font-family="Cascadia Mono, SFMono-Regular, Consolas, monospace" font-size="15" text-anchor="middle" letter-spacing="1">03</text>
-  <text x="120" y="64" fill="#f2f2f2" font-family="Segoe UI, Inter, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="26" font-weight="600" letter-spacing="7">PLAYBACK</text>
-  <text x="1152" y="60" fill="#5a5a5a" font-family="Cascadia Mono, SFMono-Regular, Consolas, monospace" font-size="10" text-anchor="end" letter-spacing="1.5">EMBEDDED / EXTERNAL</text>
-  <path d="M48 94H1152" stroke="#242424"/>
-</svg>

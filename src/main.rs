@@ -276,7 +276,7 @@ fn settings_header(ui: &mut Ui, tab: SettingsTab, _visuals: &egui::Visuals) {
 fn settings_subtitle(tab: SettingsTab) -> &'static str {
     match tab {
         SettingsTab::Library => "Folders, channels, and the archive source",
-        SettingsTab::Appearance => "Theme, accent color, and brand presentation",
+        SettingsTab::Appearance => "Theme and accent color",
         SettingsTab::Playback => "External player and resume behavior",
         SettingsTab::Cache => "Artwork storage and cleanup",
         SettingsTab::About => "Version, library statistics, and project notes",
@@ -708,37 +708,37 @@ struct TourStep {
 const TOUR_STEPS: [TourStep; 7] = [
     TourStep {
         title: "Welcome to Seshat",
-        body: "Seshat turns your downloaded Patreon posts into a fast, local library. This short tour shows where channels, downloads, settings, and playback live. You can skip it at any time.",
+        body: "Seshat keeps your Patreon library in one calm, private place. Browse creators, read posts, look through images, and watch videos without digging through folders. Everything stays on your computer, and this short tour shows you the basics.",
         target: TourTarget::Home,
     },
     TourStep {
-        title: "Your channels",
-        body: "Every downloaded creator lives in Channels, with banners, post counts, and categories. Click a channel to browse everything it contains.",
+        title: "Your creators",
+        body: "A channel is a Patreon creator. Open a channel to see all of its saved posts, videos, and images in one place. Everything you see here is stored on your computer.",
         target: TourTarget::Channels,
     },
     TourStep {
-        title: "Add a channel",
-        body: "Open Download from the + button in the header. Paste a Patreon creator or post URL, choose whether to convert HLS streams to MP4, then download it into your archive.",
+        title: "Add Patreon posts",
+        body: "Click the + button whenever you want more. Copy a link to a Patreon post or creator page, paste it into the download window, and Seshat will save that content to your library. You can refresh later to pick up new posts.",
         target: TourTarget::Download,
     },
     TourStep {
-        title: "Downloader and sign-in",
-        body: "Under Setup & tools, Seshat installs PatreonDownloader and FFmpeg. Sign in to Patreon once so future downloads can use the saved session headless in the background.",
+        title: "First-time setup",
+        body: "On your first download, open Setup & tools. Seshat can install the downloader and video converter for you. Sign in to Patreon once, and future downloads can use that saved login.",
         target: TourTarget::Download,
     },
     TourStep {
         title: "Make it yours",
-        body: "Settings > Appearance lets you switch between dark and light mode and choose an accent color. Changes are saved automatically.",
+        body: "Settings lets you choose your library folder, switch between light and dark mode, and pick an accent color. You can also decide how videos should play. Your choices are saved automatically.",
         target: TourTarget::Settings(SettingsTab::Appearance),
     },
     TourStep {
-        title: "Choose your player",
-        body: "Settings > Playback controls whether videos play inside Seshat or in an external player. In-app videos have hover controls for play, seek, volume, captions, and fullscreen.",
+        title: "Watch videos your way",
+        body: "Videos can play right inside Seshat, with controls for play, skipping, volume, captions, and fullscreen. If you prefer another player, choose it in Settings > Playback.",
         target: TourTarget::Settings(SettingsTab::Playback),
     },
     TourStep {
         title: "Find anything",
-        body: "Once your archive is populated, search, post-type filters, dynamic categories, and sorting make it easy to find a post. That's it - you're ready to explore. Replay this tour anytime from Settings > About.",
+        body: "Search by title or description, filter by videos, images, or text, and use the category buttons to narrow things down. Sort by newest, oldest, or longest. That's it - your library is ready to enjoy. Replay this tour anytime in Settings > About.",
         target: TourTarget::Finish,
     },
 ];
@@ -1146,16 +1146,13 @@ impl SeshatApp {
         let empty_archive = self.catalog.channels.is_empty();
         let body = match (step_index, empty_archive) {
             (0, true) => {
-                "Seshat is ready for your first archive. This short tour shows how to add channels, manage downloads, and make the app your own."
-            }
-            (0, false) => {
-                "Your Patreon archive is organized into a fast, local library. This short tour shows where channels, downloads, settings, and playback live."
+                "Seshat keeps your Patreon library in one private place. This short tour shows how to add your first creator, download posts, and make Seshat your own."
             }
             (1, true) => {
-                "Channels you add will appear here, with banners and post counts. Use the next step to archive your first creator."
+                "Channels you add will appear here. Each channel is a Patreon creator, and opening one shows all of their saved posts."
             }
             (6, true) => {
-                "Once your first channel is downloaded, search, post-type filters, dynamic categories, and sorting will help you find posts. Replay this tour anytime from Settings > About."
+                "Once you download your first channel, search, category buttons, and sorting will make it easy to find a post. Replay this tour anytime in Settings > About."
             }
             _ => step.body,
         };
@@ -1613,20 +1610,6 @@ impl SeshatApp {
                                         self.persist_settings();
                                     }
 
-                                    ui.add_space(18.0);
-                                    ui.add(egui::Label::new(
-                                        RichText::new("Logo").size(13.0).strong(),
-                                    ));
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(
-                                                "The white Seal of Seshat mark is used in the header badge and on the home banner.",
-                                            )
-                                            .size(12.0)
-                                            .color(visuals.weak_text_color()),
-                                        )
-                                        .wrap(),
-                                    );
                                 }
                                 SettingsTab::Playback => {
                                     settings_header(ui, SettingsTab::Playback, &visuals);
@@ -3283,6 +3266,10 @@ impl SeshatApp {
             Pos2::new(row_rect.center().x, row_rect.center().y),
             Vec2::new(search_width, 34.0),
         );
+        let accent = ui.visuals().hyperlink_color;
+        let search_bg = ui.visuals().extreme_bg_color;
+        ui.painter().rect_filled(search_rect, 9.0, search_bg);
+
         let search = ui
             .scope_builder(
                 egui::UiBuilder::new()
@@ -3295,12 +3282,44 @@ impl SeshatApp {
                         TextEdit::singleline(&mut self.search)
                             .hint_text("Search the archive")
                             .desired_width(search_width)
-                            .margin(Margin::symmetric(12, 8))
+                            .frame(Frame::NONE.inner_margin(Margin {
+                                left: 34,
+                                right: 12,
+                                top: 8,
+                                bottom: 8,
+                            }))
                             .align(Align2::LEFT_CENTER),
                     )
                 },
             )
             .inner;
+
+        let (search_tint, search_stroke_width) = if search.has_focus() {
+            (accent, 1.4)
+        } else {
+            (ui.visuals().weak_text_color(), 1.0)
+        };
+        let painter = ui.painter();
+        painter.rect_stroke(
+            search_rect,
+            9.0,
+            Stroke::new(search_stroke_width, search_tint),
+            StrokeKind::Inside,
+        );
+        let icon_center = Pos2::new(search_rect.left() + 17.0, search_rect.center().y);
+        painter.circle_stroke(
+            icon_center,
+            5.0,
+            Stroke::new(search_stroke_width, search_tint),
+        );
+        painter.line_segment(
+            [
+                icon_center + Vec2::new(3.6, 3.6),
+                icon_center + Vec2::new(8.5, 8.5),
+            ],
+            Stroke::new(search_stroke_width, search_tint),
+        );
+
         if search.changed() {
             self.search_tokens = self
                 .search
@@ -6278,7 +6297,7 @@ fn post_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) ->
         ui.painter().rect_stroke(
             rect,
             14.0,
-            Stroke::new(1.2, ui.visuals().text_color()),
+            Stroke::new(1.5, ui.visuals().hyperlink_color),
             StrokeKind::Inside,
         );
     }
