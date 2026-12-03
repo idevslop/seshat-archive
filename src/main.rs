@@ -5,12 +5,13 @@ mod catalog;
 mod downloader;
 mod model;
 mod player;
+mod update;
 mod video;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
@@ -643,6 +644,16 @@ struct SeshatApp {
     download_convert: bool,
     patreon_signed_in: bool,
     patreon_status_checked: Instant,
+    update_check: Option<Receiver<Result<Option<update::ReleaseInfo>, String>>>,
+    update_checking: bool,
+    update_manual: bool,
+    update_release: Option<update::ReleaseInfo>,
+    update_download: Option<Receiver<update::DownloadEvent>>,
+    update_progress: f32,
+    update_message: String,
+    update_ready: Option<PathBuf>,
+    update_error: Option<String>,
+    update_dismissed: bool,
     tour_active: bool,
     tour_step: usize,
     tour_completed: bool,
@@ -761,6 +772,7 @@ impl SeshatApp {
         let player = player::find_player_for(&player_pref);
         downloader::cleanup_placeholders(&data_dir);
 
+        let update_check = Some(update::start_check());
         let (catalog, error) = match catalog::load_catalog(&data_dir, &cache_dir) {
             Ok(catalog) => (catalog, None),
             Err(error) => (Catalog::default(), Some(error)),
@@ -817,6 +829,16 @@ impl SeshatApp {
             download_convert: true,
             patreon_signed_in: browser::has_saved_login(),
             patreon_status_checked: Instant::now(),
+            update_check,
+            update_checking: true,
+            update_manual: false,
+            update_release: None,
+            update_download: None,
+            update_progress: 0.0,
+            update_message: String::new(),
+            update_ready: None,
+            update_error: None,
+            update_dismissed: false,
             tour_active: !tour_completed,
             tour_step: 0,
             tour_completed,
@@ -1398,6 +1420,9 @@ impl SeshatApp {
         let mut clear_resume = false;
         let mut open_cache = false;
         let mut replay_tour = false;
+        let mut check_updates = false;
+        let mut download_update = false;
+        let mut start_install = false;
 
         egui::Modal::new(egui::Id::unique("seshat-settings-modal"))
             .backdrop_color(Color32::from_black_alpha(185))
@@ -1787,7 +1812,118 @@ impl SeshatApp {
                                         .size(12.0)
                                         .color(visuals.weak_text_color()),
                                     ).wrap());
-                                    ui.add_space(18.0);
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Label::new(
+                                            RichText::new("Updates").size(13.0).strong(),
+                                        ));
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let can_check = !self.update_checking
+                                                    && self.update_download.is_none()
+                                                    && self.update_ready.is_none();
+                                                if ui
+                                                    .add_enabled(
+                                                        can_check,
+                                                        egui::Button::new(
+                                                            if self.update_checking {
+                                                                "Checking..."
+                                                            } else {
+                                                                "Check for updates"
+                                                            },
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    check_updates = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    if self.update_checking {
+                                        ui.add(egui::Label::new(
+                                            RichText::new("Checking GitHub for a new release...")
+                                                .size(11.5)
+                                                .color(visuals.weak_text_color()),
+                                        ));
+                                    } else if self.update_download.is_some() {
+                                        thin_progress_bar(
+                                            ui,
+                                            self.update_progress,
+                                            &self.update_message,
+                                            None,
+                                        );
+                                    } else if self.update_ready.is_some() {
+                                        ui.add(egui::Label::new(
+                                            RichText::new("Update downloaded. Restart to finish.")
+                                                .size(11.5)
+                                                .color(visuals.weak_text_color()),
+                                        ));
+                                        ui.add_space(6.0);
+                                        if update_primary_button(
+                                            ui,
+                                            "Restart and update",
+                                            self.dark,
+                                        )
+                                        .clicked()
+                                        {
+                                            start_install = true;
+                                        }
+                                    } else if let Some(release) = &self.update_release {
+                                        ui.add(egui::Label::new(
+                                            RichText::new(format!(
+                                                "Seshat {} is available.",
+                                                release.version
+                                            ))
+                                            .size(11.5)
+                                            .color(visuals.weak_text_color()),
+                                        ));
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if update_primary_button(
+                                                ui,
+                                                "Download update",
+                                                self.dark,
+                                            )
+                                            .clicked()
+                                            {
+                                                download_update = true;
+                                            }
+                                            if !release.html_url.is_empty()
+                                                && ui.link("Release notes").clicked()
+                                            {
+                                                ctx.open_url(OpenUrl::new_tab(
+                                                    release.html_url.clone(),
+                                                ));
+                                            }
+                                        });
+                                    } else {
+                                        ui.add(egui::Label::new(
+                                            RichText::new(if self.update_message.is_empty() {
+                                                "Check GitHub for a newer release."
+                                            } else {
+                                                &self.update_message
+                                            })
+                                            .size(11.5)
+                                            .color(visuals.weak_text_color()),
+                                        ));
+                                    }
+                                    if let Some(error) = &self.update_error {
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(error)
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(226, 112, 112)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(12.0);
                                     ui.separator();
                                     ui.add_space(12.0);
                                     ui.add(egui::Label::new(
@@ -1848,6 +1984,15 @@ impl SeshatApp {
         if replay_tour {
             self.settings_open = false;
             self.start_tour();
+        }
+        if check_updates {
+            self.start_update_check(true);
+        }
+        if download_update {
+            self.start_update_download();
+        }
+        if start_install {
+            self.install_update(ctx);
         }
         if close {
             self.settings_open = false;
@@ -2034,6 +2179,246 @@ impl SeshatApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else {
             self.start_next_update();
+        }
+    }
+
+    fn poll_update_tasks(&mut self, ctx: &egui::Context) {
+        let mut active = false;
+
+        if self.update_check.is_some() {
+            active = true;
+            let result = match self
+                .update_check
+                .as_ref()
+                .map(|receiver| receiver.try_recv())
+            {
+                Some(Ok(result)) => Some(result),
+                Some(Err(TryRecvError::Disconnected)) => {
+                    Some(Err("The update check stopped unexpectedly.".to_owned()))
+                }
+                Some(Err(TryRecvError::Empty)) | None => None,
+            };
+            if let Some(result) = result {
+                self.update_check = None;
+                self.update_checking = false;
+                let manual = self.update_manual;
+                self.update_manual = false;
+                match result {
+                    Ok(Some(release)) => {
+                        self.update_release = Some(release);
+                        self.update_dismissed = false;
+                        self.update_error = None;
+                        self.update_message.clear();
+                    }
+                    Ok(None) => {
+                        self.update_release = None;
+                        self.update_error = None;
+                        self.update_message = "You're on the latest version.".to_owned();
+                    }
+                    Err(error) => {
+                        if manual {
+                            self.update_error = Some(error);
+                            self.update_message.clear();
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.update_download.is_some() {
+            active = true;
+            let mut finished = None;
+            if let Some(receiver) = self.update_download.as_ref() {
+                while let Ok(event) = receiver.try_recv() {
+                    match event {
+                        update::DownloadEvent::Progress(progress, message) => {
+                            self.update_progress = progress;
+                            self.update_message = message;
+                        }
+                        update::DownloadEvent::Done(result) => {
+                            finished = Some(result);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(result) = finished {
+                self.update_download = None;
+                self.update_dismissed = false;
+                match result {
+                    Ok(path) => {
+                        self.update_progress = 1.0;
+                        self.update_message = "Update downloaded. Restart to finish.".to_owned();
+                        self.update_error = None;
+                        self.update_ready = Some(path);
+                    }
+                    Err(error) => {
+                        self.update_error = Some(error);
+                        self.update_message.clear();
+                    }
+                }
+            }
+        }
+
+        if active {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_checking || self.update_download.is_some() || self.update_ready.is_some() {
+            return;
+        }
+        self.update_check = Some(update::start_check());
+        self.update_checking = true;
+        self.update_manual = manual;
+        self.update_error = None;
+        if manual {
+            self.update_message = "Checking for updates...".to_owned();
+        }
+    }
+
+    fn start_update_download(&mut self) {
+        if self.update_download.is_some() {
+            return;
+        }
+        let Some(release) = self.update_release.clone() else {
+            return;
+        };
+        self.update_error = None;
+        self.update_ready = None;
+        self.update_progress = 0.0;
+        self.update_message = "Starting update...".to_owned();
+        self.update_download = Some(update::start_download(release));
+    }
+
+    fn install_update(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.update_ready.clone() else {
+            return;
+        };
+        match update::install_and_restart(&path) {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(error) => {
+                self.update_error = Some(error);
+                self.update_message.clear();
+            }
+        }
+    }
+
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        if self.tour_active
+            || self.settings_open
+            || self.download_open
+            || self.channel_settings.is_some()
+            || self.delete_channel.is_some()
+            || self.update_dismissed
+        {
+            return;
+        }
+        let Some(release) = self.update_release.clone() else {
+            return;
+        };
+        let theme = if self.dark { Theme::Dark } else { Theme::Light };
+        let visuals = ctx.style_of(theme).visuals.clone();
+        let error = self.update_error.clone();
+        let ready = self.update_ready.is_some();
+        let downloading = self.update_download.is_some();
+        let progress = self.update_progress;
+        let message = self.update_message.clone();
+        let dark = self.dark;
+        let mut dismiss = false;
+        let mut download = false;
+        let mut install = false;
+        let mut notes = false;
+
+        egui::Area::new(egui::Id::unique("seshat-update-banner"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(visuals.window_fill)
+                    .corner_radius(14.0)
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .stroke(Stroke::new(
+                        1.0,
+                        visuals.widgets.noninteractive.bg_stroke.color,
+                    ))
+                    .show(ui, |ui| {
+                        ui.set_width(330.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(
+                                RichText::new("Update available").size(15.0).strong(),
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if modal_close_button(ui).on_hover_text("Dismiss").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Seshat {} is available. You're using {}.",
+                                    release.version,
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .size(11.5)
+                                .color(visuals.weak_text_color()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        if downloading {
+                            thin_progress_bar(ui, progress, &message, None);
+                        } else if ready {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Ready to install. Seshat will restart.")
+                                        .size(11.5)
+                                        .color(visuals.weak_text_color()),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(7.0);
+                            if update_primary_button(ui, "Restart and update", dark).clicked() {
+                                install = true;
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                if update_primary_button(ui, "Update now", dark).clicked() {
+                                    download = true;
+                                }
+                                if ui.link("Release notes").clicked() {
+                                    notes = true;
+                                }
+                            });
+                        }
+                        if let Some(error) = &error {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(error)
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(226, 112, 112)),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            });
+
+        if dismiss {
+            self.update_dismissed = true;
+        }
+        if download {
+            self.start_update_download();
+        }
+        if install {
+            self.install_update(ctx);
+        }
+        if notes {
+            ctx.open_url(OpenUrl::new_tab(release.html_url));
         }
     }
 
@@ -3399,14 +3784,6 @@ impl SeshatApp {
                     }
                 });
             });
-
-        ui.add_space(4.0);
-        let bottom = ui.max_rect().bottom();
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            bottom,
-            Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-        );
 
         if let Some(view) = next_view {
             self.set_view(view);
@@ -4819,11 +5196,13 @@ impl eframe::App for SeshatApp {
             });
 
         self.poll_download_tasks(&ctx);
+        self.poll_update_tasks(&ctx);
         self.toast(&ctx);
         self.settings_modal(&ctx);
         self.download_modal(&ctx);
         self.channel_settings_modal(&ctx);
         self.delete_channel_modal(&ctx);
+        self.update_banner(&ctx);
         self.tour_modal(&ctx);
         resize_handles(ui);
     }
@@ -4992,6 +5371,20 @@ fn format_eta(progress: f32, started: Instant) -> Option<String> {
     } else {
         format!("{}h {:02}m left", remaining / 3600, (remaining % 3600) / 60)
     })
+}
+
+fn update_primary_button(ui: &mut Ui, label: &str, dark: bool) -> egui::Response {
+    let (fill, text) = if dark {
+        (Color32::WHITE, Color32::BLACK)
+    } else {
+        (Color32::from_rgb(24, 24, 24), Color32::WHITE)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).strong().color(text))
+            .fill(fill)
+            .corner_radius(8.0)
+            .min_size(Vec2::new(118.0, 32.0)),
+    )
 }
 
 fn thin_progress_bar(ui: &mut Ui, progress: f32, label: &str, eta: Option<&str>) {
