@@ -12,6 +12,10 @@
   <b>A native Windows app for downloading, archiving, and playing Patreon posts.</b>
 </p>
 
+<p align="center">
+  <img src="assets/readme/screens/grid.png" alt="Seshat Archive: welcome, download, appearance, and playback screens" width="78%">
+</p>
+
 ## What it does
 
 Seshat Archive turns exported Patreon folders into a local, searchable library — and can download new creators or posts into it. Everything runs natively: no browser, no server, no database.

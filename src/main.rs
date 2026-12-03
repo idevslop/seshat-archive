@@ -3332,25 +3332,6 @@ impl SeshatApp {
             }
         }
 
-        let download_rect = Rect::from_center_size(
-            Pos2::new(search_rect.right() + 22.0, row_rect.center().y),
-            Vec2::new(34.0, 34.0),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(download_rect)
-                .layout(Layout::centered_and_justified(egui::Direction::TopDown))
-                .id_salt("header-download"),
-            |ui| {
-                if plus_button(ui)
-                    .on_hover_text("Download from Patreon")
-                    .clicked()
-                {
-                    open_download = true;
-                }
-            },
-        );
-
         let refresh_rect = Rect::from_center_size(
             Pos2::new(row_rect.right() - 60.0, row_rect.center().y),
             Vec2::new(34.0, 34.0),
@@ -3408,6 +3389,13 @@ impl SeshatApp {
                         if nav_tab(ui, &channel.name, selected, channel.avatar.as_ref()).clicked() {
                             next_view = Some(View::Channel(channel.id.clone()));
                         }
+                    }
+                    ui.add_space(2.0);
+                    if plus_button(ui)
+                        .on_hover_text("Add a channel from Patreon")
+                        .clicked()
+                    {
+                        open_download = true;
                     }
                 });
             });
@@ -5224,13 +5212,13 @@ fn refresh_button(ui: &mut Ui) -> egui::Response {
 }
 
 fn plus_button(ui: &mut Ui) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::click());
     let hovered = response.hovered();
     let dark = ui.visuals().dark_mode;
     if hovered {
         ui.painter().circle_filled(
             rect.center(),
-            17.0,
+            15.0,
             if dark {
                 Color32::from_rgb(30, 30, 30)
             } else {
