@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/readme/screens/grid-3.png" alt="Seshat Archive: welcome, gallery, appearance, and download screens" width="78%">
+  <img src="assets/readme/screens/grid-4.png" alt="Seshat Archive: welcome, gallery, appearance, and download screens" width="78%">
 </p>
 
 ## What it does
