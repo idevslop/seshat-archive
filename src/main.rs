@@ -2911,7 +2911,7 @@ impl SeshatApp {
                                         RichText::new("Patreon link").size(13.0).strong(),
                                     ));
                                     ui.add_space(5.0);
-                                    ui.add_sized(
+                                    let url_response = ui.add_sized(
                                         [ui.available_width(), 38.0],
                                         TextEdit::singleline(&mut url)
                                             .hint_text(
@@ -2919,6 +2919,9 @@ impl SeshatApp {
                                             )
                                             .margin(Margin::symmetric(12, 9)),
                                     );
+                                    if reset_scroll {
+                                        url_response.request_focus();
+                                    }
                                     ui.add_space(5.0);
                                     let valid = is_patreon_url(&url);
                                     if !url.trim().is_empty() && !valid {

@@ -18,8 +18,13 @@
 
 ## Preview
 
-https://github.com/user-attachments/assets/159923ed-e907-4899-9084-25e8c2664d87
+<p align="center">
+  <a href="https://idevslop.github.io/seshat-archive/assets/readme/preview.mp4">
+    <img src="assets/readme/preview-poster.jpg" alt="Watch the 35-second Seshat Archive preview" width="78%">
+  </a>
+</p>
 
+<p align="center"><a href="https://idevslop.github.io/seshat-archive/assets/readme/preview.mp4">Watch the 35-second preview</a></p>
 
 ## What it does
 
