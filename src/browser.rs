@@ -3,6 +3,8 @@ use std::fs;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +23,9 @@ use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     TerminateProcess,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, ShowWindow,
+};
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -33,6 +38,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[allow(dead_code)]
 pub struct BrowserSession {
     child: Child,
     job: HANDLE,
@@ -57,6 +63,113 @@ pub fn profile_dir() -> PathBuf {
             .join("browser-profile")
     } else {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("browser-profile")
+    }
+}
+
+pub fn downloader_profile_dir() -> Option<PathBuf> {
+    let app_data = std::env::var_os("APPDATA")?;
+    let tools = PathBuf::from(app_data)
+        .join("SeshatArchive")
+        .join("tools")
+        .join("PatreonDownloader");
+    find_named_directory(&tools, "chromedata", 5)
+}
+
+pub fn prepare_downloader_profile(exe: &Path) -> Option<PathBuf> {
+    let destination = exe
+        .parent()
+        .map(|parent| parent.join("chromedata"))
+        .or_else(downloader_profile_dir)?;
+    let source = profile_dir();
+    if !source.is_dir() || !saved_login_state().unwrap_or(false) {
+        return Some(destination);
+    }
+    cleanup_profile(destination.clone(), false);
+    let _ = fs::create_dir_all(destination.join("Default").join("Network"));
+    for relative in [
+        "Local State",
+        "Default/Network/Cookies",
+        "Default/Network/Cookies-journal",
+        "Default/Network/Cookies-wal",
+        "Default/Network/Cookies-shm",
+        "Default/Cookies",
+        "Default/Preferences",
+    ] {
+        let from = source.join(relative);
+        if !from.is_file() {
+            continue;
+        }
+        let to = destination.join(relative);
+        if let Some(parent) = to.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::copy(from, to);
+    }
+    Some(destination)
+}
+
+struct HideContext {
+    needle: String,
+}
+
+unsafe extern "system" fn hide_chrome_window(
+    window: windows_sys::Win32::Foundation::HWND,
+    context: windows_sys::Win32::Foundation::LPARAM,
+) -> i32 {
+    if unsafe { IsWindowVisible(window) } == 0 {
+        return 1;
+    }
+    let context = unsafe { &*(context as *const HideContext) };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(window, &mut pid);
+    }
+    if let Some(command_line) = process_command_line(pid) {
+        if command_line.to_lowercase().contains(&context.needle) {
+            unsafe {
+                ShowWindow(window, SW_HIDE);
+            }
+        }
+    }
+    1
+}
+
+pub struct ChromeWindowHider {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ChromeWindowHider {
+    pub fn start(needle: String) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                let context = HideContext {
+                    needle: needle.to_lowercase(),
+                };
+                unsafe {
+                    EnumWindows(
+                        Some(hide_chrome_window),
+                        &context as *const _ as windows_sys::Win32::Foundation::LPARAM,
+                    );
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for ChromeWindowHider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -297,8 +410,7 @@ fn terminate_process_tree(pid: u32) {
     }
 }
 
-fn cleanup_stale_headless() -> bool {
-    let profile_path = profile_dir();
+fn cleanup_profile(profile_path: PathBuf, headless_only: bool) -> bool {
     let profile = profile_path.to_string_lossy().to_lowercase();
     if profile.is_empty() {
         return false;
@@ -324,7 +436,7 @@ fn cleanup_stale_headless() -> bool {
             if let Some(command_line) = process_command_line(entry.th32ProcessID) {
                 let command_line = command_line.to_lowercase();
                 if command_line.contains(&profile)
-                    && (is_headless_shell || command_line.contains("--headless"))
+                    && (!headless_only || is_headless_shell || command_line.contains("--headless"))
                 {
                     terminate_process_tree(entry.th32ProcessID);
                     killed.push(entry.th32ProcessID);
@@ -352,6 +464,10 @@ fn cleanup_stale_headless() -> bool {
     true
 }
 
+fn cleanup_stale_headless() -> bool {
+    cleanup_profile(profile_dir(), true)
+}
+
 fn create_job() -> HANDLE {
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -374,6 +490,7 @@ fn create_job() -> HANDLE {
     }
 }
 
+#[allow(dead_code)]
 pub fn start_headless() -> Result<BrowserSession, String> {
     let profile = ensure_profile()?;
     let _ = cleanup_stale_headless();

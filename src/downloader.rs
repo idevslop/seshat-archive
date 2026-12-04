@@ -483,15 +483,10 @@ pub fn start_download(
             ))));
             return;
         }
-        let browser = match crate::browser::start_headless() {
-            Ok(browser) => browser,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&staging);
-                let _ = sender.send(RunEvent::Done(Err(error)));
-                return;
-            }
-        };
-
+        let profile = crate::browser::prepare_downloader_profile(&exe);
+        let _hider = profile.as_ref().map(|path| {
+            crate::browser::ChromeWindowHider::start(path.to_string_lossy().to_lowercase())
+        });
         let mut command = Command::new(&exe);
         command
             .arg("--url")
@@ -501,9 +496,7 @@ pub fn start_download(
             .arg("--descriptions")
             .arg("--embeds")
             .arg("--campaign-images")
-            .arg("--json")
-            .arg("--remote-browser-address")
-            .arg(&browser.address);
+            .arg("--json");
         if let Some(parent) = exe.parent() {
             command.current_dir(parent);
         }
@@ -759,7 +752,6 @@ fn run_channel_downloader(
     exe: &Path,
     url: &str,
     channel: &Path,
-    browser_address: &str,
     sender: &Sender<UpdateEvent>,
 ) -> Result<(), String> {
     let _ = sender.send(UpdateEvent::Status("Contacting Patreon...".to_owned()));
@@ -774,9 +766,7 @@ fn run_channel_downloader(
         .arg("--campaign-images")
         .arg("--json")
         .arg("--file-exists-action")
-        .arg("KeepExisting")
-        .arg("--remote-browser-address")
-        .arg(browser_address);
+        .arg("KeepExisting");
     if let Some(parent) = exe.parent() {
         command.current_dir(parent);
     }
@@ -808,20 +798,14 @@ pub fn start_channel_update(
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let _ = fs::create_dir_all(&channel);
-        let _ = sender.send(UpdateEvent::Status(
-            "Opening background browser...".to_owned(),
-        ));
-        let browser = match crate::browser::start_headless() {
-            Ok(browser) => browser,
-            Err(error) => {
-                let _ = sender.send(UpdateEvent::Done(Err(error)));
-                return;
-            }
-        };
+        let _ = sender.send(UpdateEvent::Status("Contacting Patreon...".to_owned()));
+        let profile = crate::browser::prepare_downloader_profile(&exe);
+        let _hider = profile.as_ref().map(|path| {
+            crate::browser::ChromeWindowHider::start(path.to_string_lossy().to_lowercase())
+        });
         let placeholders = create_placeholders(&channel);
-        let result = run_channel_downloader(&exe, &url, &channel, &browser.address, &sender);
+        let result = run_channel_downloader(&exe, &url, &channel, &sender);
         remove_placeholders(placeholders);
-        drop(browser);
 
         match result {
             Ok(()) => {

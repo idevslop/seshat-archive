@@ -391,53 +391,7 @@ fn clear_resume_history(cache_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn acquire_single_instance() -> bool {
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-
-    let name = "Local\\SeshatArchive-SingleInstance"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if handle.is_null() {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() != Some(183)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn acquire_single_instance() -> bool {
-    true
-}
-
-#[cfg(target_os = "windows")]
-fn focus_existing_instance() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
-    };
-
-    let title = "Seshat Archive"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    unsafe {
-        let window = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !window.is_null() {
-            ShowWindow(window, SW_RESTORE);
-            SetForegroundWindow(window);
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn focus_existing_instance() {}
-
 fn main() -> eframe::Result<()> {
-    if !acquire_single_instance() {
-        focus_existing_instance();
-        return Ok(());
-    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
@@ -3230,7 +3184,7 @@ impl SeshatApp {
                                     RichText::new(if self.patreon_signed_in {
                                         "Patreon is connected. Downloads reuse the saved Chrome session in %APPDATA%\\SeshatArchive\\browser-profile."
                                     } else {
-                                        "Sign in once to save your Patreon session locally. Chrome encrypts the cookies in an isolated profile under %APPDATA%\\SeshatArchive\\browser-profile, and normal downloads run Chrome headless in the background."
+                                        "Sign in once to save your Patreon session locally. Chrome encrypts the cookies in an isolated profile under %APPDATA%\\SeshatArchive\\browser-profile, and normal downloads run Chrome in the background without opening a window."
                                     })
                                     .size(10.5)
                                     .color(visuals.weak_text_color()),
