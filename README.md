@@ -78,7 +78,7 @@ The binary is written to `target\release\SeshatArchive.exe`. Prebuilt binaries a
 
 ## Support
 
-If Seshat has been useful, crypto tips are welcome: [zaps.bio/support/xSx1dS](https://zaps.bio/support/xSx1dS).
+If Seshat has been useful, crypto tips are welcome: [zaps.bio/support/xSx1dS](https://zaps.bio/support/xSx1dS). Or directly via lightning: idevslop@strike.me
 
 ## License
 
