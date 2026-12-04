@@ -816,6 +816,13 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
             .and_then(Value::as_u64)
             .or_else(|| image_attrs.get("height").and_then(Value::as_u64))
             .unwrap_or(0) as u32;
+        let dimension_source = local_image_path
+            .as_deref()
+            .or_else(|| cached_remote_ok.then_some(cached_remote.as_path()));
+        let (width, height) = dimension_source
+            .and_then(|path| image::image_dimensions(path).ok())
+            .filter(|(width, height)| *width > 0 && *height > 0)
+            .unwrap_or((width, height));
         let patreon_url = get_str(attrs, "url");
         let search_text = format!(
             "{} {} {} {} {}",
