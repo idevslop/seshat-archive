@@ -19,13 +19,13 @@
 ## Preview
 
 <p align="center">
-  <a href="https://idevslop.github.io/seshat-archive/preview/">
+  <a href="assets/readme/preview.mp4">
     <img src="assets/readme/preview-poster.jpg" alt="Play the Seshat Archive preview video" width="88%">
   </a>
 </p>
 
 <p align="center">
-  <sub>36-second tour: gallery, channel pages, in-app playback, and search. <a href="https://idevslop.github.io/seshat-archive/preview/">Watch the preview</a></sub>
+  <sub>36-second tour: gallery, channel pages, in-app playback, and search. <a href="assets/readme/preview.mp4">Watch or download the preview</a></sub>
 </p>
 
 ## What it does
