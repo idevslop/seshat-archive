@@ -195,6 +195,7 @@ impl MpvPlayer {
         volume: f64,
         muted: bool,
         captions: bool,
+        start_at: Option<f64>,
     ) -> Result<Self, String> {
         let library = MpvLibrary::load(
             &find_library().ok_or_else(|| "libmpv-2.dll was not found".to_owned())?,
@@ -238,6 +239,9 @@ impl MpvPlayer {
             if let Err(error) = set(name, value) {
                 eprintln!("[seshat] mpv option {name}: {error}");
             }
+        }
+        if let Some(start_at) = start_at.filter(|value| value.is_finite() && *value > 0.0) {
+            let _ = set("start", &format!("{start_at:.3}"));
         }
         let _ = set("volume", &format!("{volume:.0}"));
         let _ = set("mute", if muted { "yes" } else { "no" });

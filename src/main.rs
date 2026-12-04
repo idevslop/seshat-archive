@@ -66,6 +66,7 @@ struct StoredSettings {
     player: Option<String>,
     archival: Vec<String>,
     auto_update: Vec<String>,
+    resume_playback: Option<bool>,
     tour_completed: Option<bool>,
 }
 
@@ -126,6 +127,9 @@ fn load_settings() -> StoredSettings {
                     .collect()
             })
             .unwrap_or_default(),
+        resume_playback: value
+            .get("resume_playback")
+            .and_then(|value| value.as_bool()),
         tour_completed: value
             .get("tour_completed")
             .and_then(|value| value.as_bool()),
@@ -139,6 +143,7 @@ fn save_settings(
     player: &str,
     archival: &HashSet<String>,
     auto_update: &HashSet<String>,
+    resume_playback: bool,
     tour_completed: bool,
 ) -> Result<(), String> {
     let settings = settings_path();
@@ -155,6 +160,7 @@ fn save_settings(
         "player": player,
         "archival_channels": archival,
         "auto_update_channels": auto_update,
+        "resume_playback": resume_playback,
         "tour_completed": tour_completed,
     });
     fs::write(
@@ -285,6 +291,13 @@ fn settings_subtitle(tab: SettingsTab) -> &'static str {
         SettingsTab::Cache => "Artwork storage and cleanup",
         SettingsTab::About => "Version, library statistics, and project notes",
     }
+}
+
+fn open_in_explorer(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
 
 fn settings_path_box(ui: &mut Ui, visuals: &egui::Visuals, path: &str) {
@@ -630,6 +643,7 @@ struct SeshatApp {
     player_volume: f64,
     player_muted: bool,
     player_captions: bool,
+    resume_playback: bool,
     embedded: Option<video::MpvPlayer>,
     video_fullscreen: bool,
     video_theater: bool,
@@ -820,6 +834,7 @@ impl SeshatApp {
             player_volume: 100.0,
             player_muted: false,
             player_captions: true,
+            resume_playback: saved.resume_playback.unwrap_or(true),
             embedded: None,
             video_fullscreen: false,
             video_theater: false,
@@ -956,6 +971,7 @@ impl SeshatApp {
             &self.player_pref,
             &self.archival_channels,
             &self.auto_update_channels,
+            self.resume_playback,
             self.tour_completed,
         ) {
             self.notify(error);
@@ -1164,6 +1180,11 @@ impl SeshatApp {
         let Some(post) = self.catalog.post(post_id).cloned() else {
             return;
         };
+        let resume_at = if self.resume_playback {
+            self.watch_state.resume_position(&post.id)
+        } else {
+            None
+        };
         if self.prefers_embedded() {
             if let Some(video_path) = post.video_path.as_ref() {
                 if !video::library_available() {
@@ -1175,13 +1196,18 @@ impl SeshatApp {
                         self.player_volume,
                         self.player_muted,
                         self.player_captions,
+                        resume_at,
                     ) {
                         Ok(player) => {
                             self.stop_video();
                             self.embedded = Some(player);
                             self.video_controls_opacity = 1.0;
                             self.video_activity = Instant::now();
-                            self.notify("Playing in Seshat.");
+                            if let Some(start) = resume_at {
+                                self.notify(format!("Resuming at {}.", format_time(start)));
+                            } else {
+                                self.notify("Playing in Seshat.");
+                            }
                             return;
                         }
                         Err(error) => {
@@ -1601,6 +1627,13 @@ impl SeshatApp {
                                             self.reload(true);
                                             self.enqueue_auto_updates(true);
                                         }
+                                        if ui
+                                            .button("Open folder")
+                                            .on_hover_text("Open the archive folder in Explorer")
+                                            .clicked()
+                                        {
+                                            open_in_explorer(&self.data_dir);
+                                        }
                                     });
                                     ui.add_space(12.0);
                                     ui.add(egui::Label::new(
@@ -1803,7 +1836,17 @@ impl SeshatApp {
                                         .size(11.5)
                                         .color(visuals.weak_text_color()),
                                     ).wrap());
-                                    ui.add_space(16.0);
+                                    ui.add_space(14.0);
+                                    if ui
+                                        .checkbox(
+                                            &mut self.resume_playback,
+                                            "Resume in-app videos from the last position",
+                                        )
+                                        .changed()
+                                    {
+                                        self.persist_settings();
+                                    }
+                                    ui.add_space(14.0);
                                     ui.add(egui::Label::new(
                                         RichText::new("Resume history").size(13.0).strong(),
                                     ));
@@ -3935,6 +3978,7 @@ impl SeshatApp {
     fn home(&mut self, ui: &mut Ui) {
         if self.search.is_empty() {
             self.archive_hero(ui);
+            self.continue_watching(ui);
         }
 
         self.toolbar(ui, "Latest", self.filtered_count(None));
@@ -3949,6 +3993,68 @@ impl SeshatApp {
             self.toggle_bookmark(&id);
         }
         self.footer(ui);
+    }
+
+    fn continue_watching(&mut self, ui: &mut Ui) {
+        let ids = self.watch_state.continue_watching_ids();
+        let posts = ids
+            .iter()
+            .filter_map(|id| self.catalog.post(id))
+            .filter(|post| post.has_video())
+            .collect::<Vec<_>>();
+        if posts.is_empty() {
+            return;
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(
+                RichText::new("Continue watching").size(18.0).strong(),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(egui::Label::new(
+                    RichText::new(format!("{} in progress", posts.len()))
+                        .size(10.5)
+                        .color(ui.visuals().weak_text_color()),
+                ));
+            });
+        });
+        ui.add_space(7.0);
+        let mut open = None;
+        let mut remove = None;
+        ScrollArea::horizontal()
+            .id_salt("continue-watching")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for post in &posts {
+                        let channel = self.catalog.channel_for_post(post);
+                        let action = side_card(
+                            ui,
+                            post,
+                            channel,
+                            360.0,
+                            self.watch_state.progress(&post.id),
+                            true,
+                        );
+                        if action.open {
+                            open = Some(post.id.clone());
+                        }
+                        if action.remove {
+                            remove = Some(post.id.clone());
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+        if let Some(id) = remove {
+            self.watch_state.dismiss_continue(&id);
+            self.watch_state.save();
+            self.notify("Removed from Continue watching.");
+        }
+        if let Some(id) = open {
+            self.set_view(View::Watch(id));
+        }
+        ui.add_space(6.0);
     }
 
     fn archive_hero(&mut self, ui: &mut Ui) {
@@ -4600,56 +4706,10 @@ impl SeshatApp {
                                     .open_url(OpenUrl::new_tab(post.patreon_url.clone()));
                             }
                             if post.has_video()
-                                && !self
-                                    .embedded
-                                    .as_ref()
-                                    .is_some_and(|player| player.post_id() == post.id)
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Play video")
-                                                .strong()
-                                                .color(Color32::BLACK),
-                                        )
-                                        .fill(Color32::WHITE)
-                                        .corner_radius(18.0)
-                                        .min_size(Vec2::new(120.0, 36.0)),
-                                    )
+                                && bookmark_button(ui, self.watch_state.is_bookmarked(&post.id))
                                     .clicked()
                             {
-                                play = true;
-                            }
-                            if post.has_video() {
-                                let bookmarked = self.watch_state.is_bookmarked(&post.id);
-                                let accent = ui.visuals().hyperlink_color;
-                                let color = if bookmarked {
-                                    accent
-                                } else {
-                                    ui.visuals().text_color()
-                                };
-                                let button = egui::Button::new(
-                                    RichText::new(if bookmarked {
-                                        "Bookmarked"
-                                    } else {
-                                        "Save for later"
-                                    })
-                                    .size(12.5)
-                                    .color(color),
-                                )
-                                .fill(ui.visuals().widgets.inactive.bg_fill)
-                                .corner_radius(18.0)
-                                .min_size(Vec2::new(126.0, 36.0));
-                                if ui
-                                    .add(button)
-                                    .on_hover_text(if bookmarked {
-                                        "Remove from saved videos"
-                                    } else {
-                                        "Save this video for later"
-                                    })
-                                    .clicked()
-                                {
-                                    toggle_bookmark = true;
-                                }
+                                toggle_bookmark = true;
                             }
                         });
                     });
@@ -4715,13 +4775,15 @@ impl SeshatApp {
                         ui.add_space(8.0);
                         for item in &up_next {
                             let item_channel = self.catalog.channel_for_post(item);
-                            if side_card(
+                            let action = side_card(
                                 ui,
                                 item,
                                 item_channel,
                                 364.0,
                                 self.watch_state.progress(&item.id),
-                            ) {
+                                false,
+                            );
+                            if action.open {
                                 next_view = Some(View::Watch(item.id.clone()));
                             }
                             ui.add_space(7.0);
@@ -4739,13 +4801,15 @@ impl SeshatApp {
             ui.add_space(8.0);
             for item in &up_next {
                 let item_channel = self.catalog.channel_for_post(item);
-                if side_card(
+                let action = side_card(
                     ui,
                     item,
                     item_channel,
                     width,
                     self.watch_state.progress(&item.id),
-                ) {
+                    false,
+                );
+                if action.open {
                     next_view = Some(View::Watch(item.id.clone()));
                 }
                 ui.add_space(7.0);
@@ -4835,18 +4899,26 @@ impl SeshatApp {
             }
             painter.rect_filled(rect, 14.0, Color32::from_black_alpha(40));
             let center = rect.center();
+            let accent = ui.visuals().hyperlink_color;
             painter.circle_filled(
                 center,
                 38.0,
-                Color32::from_rgba_unmultiplied(240, 240, 240, 235),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 235),
             );
+            let luminance =
+                0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+            let icon_color = if luminance > 150.0 {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            };
             painter.add(Shape::convex_polygon(
                 vec![
                     center + Vec2::new(-10.0, -15.0),
                     center + Vec2::new(18.0, 0.0),
                     center + Vec2::new(-10.0, 15.0),
                 ],
-                Color32::BLACK,
+                icon_color,
                 Stroke::NONE,
             ));
             painter.text(
@@ -6365,6 +6437,85 @@ fn paint_player_icon(painter: &egui::Painter, center: Pos2, icon: PlayerButton, 
     }
 }
 
+fn bookmark_button(ui: &mut Ui, bookmarked: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    let hovered = response.hovered();
+    if hovered || bookmarked {
+        let background = if bookmarked {
+            Color32::from_rgba_unmultiplied(
+                ui.visuals().hyperlink_color.r(),
+                ui.visuals().hyperlink_color.g(),
+                ui.visuals().hyperlink_color.b(),
+                28,
+            )
+        } else if ui.visuals().dark_mode {
+            Color32::from_rgb(42, 42, 42)
+        } else {
+            Color32::from_rgb(228, 228, 228)
+        };
+        ui.painter().circle_filled(rect.center(), 17.0, background);
+    }
+    let color = if bookmarked {
+        ui.visuals().hyperlink_color
+    } else if hovered {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    paint_bookmark_glyph(ui.painter(), rect.center(), color, bookmarked);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(if bookmarked {
+        "Remove from saved videos"
+    } else {
+        "Save this video for later"
+    })
+}
+
+fn paint_bookmark_glyph(painter: &egui::Painter, center: Pos2, color: Color32, filled: bool) {
+    let left = center.x - 4.5;
+    let right = center.x + 4.5;
+    let top = center.y - 7.0;
+    let bottom = center.y + 7.0;
+    let notch = center.y + 3.0;
+    if filled {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(left, top),
+                Pos2::new(center.x, top),
+                Pos2::new(center.x, notch),
+                Pos2::new(left, bottom),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(center.x, top),
+                Pos2::new(right, top),
+                Pos2::new(right, bottom),
+                Pos2::new(center.x, notch),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+    } else {
+        let stroke = Stroke::new(1.5, color);
+        painter.line_segment([Pos2::new(left, top), Pos2::new(left, bottom)], stroke);
+        painter.line_segment([Pos2::new(right, top), Pos2::new(right, bottom)], stroke);
+        painter.line_segment([Pos2::new(left, top), Pos2::new(right, top)], stroke);
+        painter.line_segment(
+            [Pos2::new(left, bottom), Pos2::new(center.x, notch)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(right, bottom), Pos2::new(center.x, notch)],
+            stroke,
+        );
+    }
+}
+
 fn sign_out_button(ui: &mut Ui) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(112.0, 30.0), Sense::click());
     let hovered = response.hovered();
@@ -7112,6 +7263,12 @@ struct CardAction {
     bookmark: bool,
 }
 
+#[derive(Default)]
+struct SideAction {
+    open: bool,
+    remove: bool,
+}
+
 fn post_card(
     ui: &mut Ui,
     post: &Post,
@@ -7170,25 +7327,11 @@ fn post_card(
         } else {
             Color32::WHITE
         };
-        let center = bookmark_rect.center() + Vec2::new(0.0, 1.0);
-        let stroke = Stroke::new(1.5, icon_color);
-        let left = center.x - 4.5;
-        let right = center.x + 4.5;
-        let top = center.y - 6.5;
-        let bottom = center.y + 6.5;
-        ui.painter()
-            .line_segment([Pos2::new(left, top), Pos2::new(left, bottom)], stroke);
-        ui.painter()
-            .line_segment([Pos2::new(right, top), Pos2::new(right, bottom)], stroke);
-        ui.painter()
-            .line_segment([Pos2::new(left, top), Pos2::new(right, top)], stroke);
-        ui.painter().line_segment(
-            [Pos2::new(left, bottom), Pos2::new(center.x, bottom - 3.5)],
-            stroke,
-        );
-        ui.painter().line_segment(
-            [Pos2::new(right, bottom), Pos2::new(center.x, bottom - 3.5)],
-            stroke,
+        paint_bookmark_glyph(
+            ui.painter(),
+            bookmark_rect.center() + Vec2::new(0.0, 1.0),
+            icon_color,
+            bookmarked,
         );
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -7378,7 +7521,8 @@ fn side_card(
     channel: Option<&Channel>,
     width: f32,
     progress: Option<f32>,
-) -> bool {
+    removable: bool,
+) -> SideAction {
     let height = 82.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let painter = ui.painter();
@@ -7429,6 +7573,42 @@ fn side_card(
         ui.visuals().weak_text_color(),
     );
 
+    let mut remove = false;
+    if removable && response.hovered() {
+        let close_rect = Rect::from_center_size(
+            Pos2::new(rect.right() - 17.0, rect.top() + 17.0),
+            Vec2::splat(28.0),
+        );
+        let close_hovered = ui
+            .ctx()
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|position| close_rect.contains(position));
+        ui.painter()
+            .circle_filled(close_rect.center(), 11.0, Color32::from_black_alpha(175));
+        let stroke = Stroke::new(1.5, Color32::WHITE);
+        let offset = 3.5;
+        ui.painter().line_segment(
+            [
+                close_rect.center() + Vec2::new(-offset, -offset),
+                close_rect.center() + Vec2::new(offset, offset),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                close_rect.center() + Vec2::new(offset, -offset),
+                close_rect.center() + Vec2::new(-offset, offset),
+            ],
+            stroke,
+        );
+        if close_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            remove = ui
+                .ctx()
+                .input(|input| input.pointer.button_clicked(egui::PointerButton::Primary));
+        }
+    }
+
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_stroke(
@@ -7438,7 +7618,10 @@ fn side_card(
             StrokeKind::Inside,
         );
     }
-    response.clicked()
+    SideAction {
+        open: response.clicked() && !remove,
+        remove,
+    }
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {

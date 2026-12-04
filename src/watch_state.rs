@@ -142,6 +142,39 @@ impl WatchState {
         (fraction > 0.005).then_some(fraction as f32)
     }
 
+    pub fn resume_position(&self, post_id: &str) -> Option<f64> {
+        let entry = self.entries.get(post_id)?;
+        if entry.duration <= 0.0 || entry.position <= 5.0 {
+            return None;
+        }
+        if entry.position >= entry.duration - 5.0 {
+            return None;
+        }
+        Some(entry.position)
+    }
+
+    pub fn continue_watching_ids(&self) -> Vec<String> {
+        let mut entries = self
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.duration > 0.0
+                    && entry.position > 5.0
+                    && entry.position < entry.duration - 5.0
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by(|a, b| {
+            b.last_viewed_at
+                .cmp(&a.last_viewed_at)
+                .then_with(|| b.post_id.cmp(&a.post_id))
+        });
+        entries
+            .into_iter()
+            .take(8)
+            .map(|entry| entry.post_id.clone())
+            .collect()
+    }
+
     pub fn clear_history(&mut self) {
         for entry in self.entries.values_mut() {
             entry.last_viewed_at = None;
@@ -150,6 +183,16 @@ impl WatchState {
         }
         self.entries
             .retain(|_, entry| entry.bookmarked_at.is_some());
+    }
+
+    pub fn dismiss_continue(&mut self, post_id: &str) {
+        if let Some(entry) = self.entries.get_mut(post_id) {
+            entry.position = 0.0;
+            entry.duration = 0.0;
+            if entry.bookmarked_at.is_none() && entry.last_viewed_at.is_none() {
+                self.entries.remove(post_id);
+            }
+        }
     }
 
     pub fn history_ids(&self) -> Vec<String> {
@@ -246,6 +289,18 @@ mod tests {
         assert_eq!(state.progress("post"), Some(1.0));
         state.update_progress("post", 9.8, 10.0);
         assert_eq!(state.progress("post"), Some(1.0));
+    }
+
+    #[test]
+    fn dismiss_continue_clears_progress_but_keeps_history() {
+        let mut state = WatchState::default();
+        state.record_view("post");
+        state.update_progress("post", 10.0, 30.0);
+        assert_eq!(state.continue_watching_ids(), vec!["post".to_owned()]);
+        state.dismiss_continue("post");
+        assert!(state.continue_watching_ids().is_empty());
+        assert!(state.history_ids().contains(&"post".to_owned()));
+        assert_eq!(state.progress("post"), None);
     }
 
     #[test]
