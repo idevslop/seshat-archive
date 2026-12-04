@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f0f0f">
+  <meta name="description" content="A 36-second preview of Seshat Archive, a native Windows app for browsing, archiving, and playing Patreon posts.">
+  <title>Seshat Archive — Preview</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f0f0f;
+      --panel: #171717;
+      --text: #f2f2f2;
+      --muted: #a3a3a3;
+      --line: #2a2a2a;
+      --gold: #d4af37;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 85% -10%, rgba(212, 175, 55, 0.12), transparent 42rem),
+        radial-gradient(circle at -10% 110%, rgba(255, 255, 255, 0.05), transparent 36rem),
+        var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    main {
+      width: min(1120px, calc(100% - 2rem));
+      margin: 0 auto;
+      padding: 3.5rem 0 2.5rem;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      gap: 0.9rem;
+      margin-bottom: 1.6rem;
+    }
+
+    header img {
+      width: 46px;
+      height: 46px;
+      object-fit: contain;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(1.45rem, 4vw, 2rem);
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+
+    header p {
+      margin: 0.2rem 0 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    .player {
+      position: relative;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: #000;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.5);
+      aspect-ratio: 16 / 9;
+    }
+
+    .player video {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .intro {
+      max-width: 760px;
+      margin: 1.6rem auto 1.4rem;
+      text-align: center;
+      color: var(--muted);
+      line-height: 1.6;
+      font-size: 1rem;
+    }
+
+    .intro strong { color: var(--text); font-weight: 600; }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0.7rem;
+      margin-bottom: 2.2rem;
+    }
+
+    .button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 0 1.15rem;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: var(--panel);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.95rem;
+      font-weight: 600;
+      transition: border-color 120ms ease, transform 120ms ease;
+    }
+
+    .button:hover {
+      border-color: #4a4a4a;
+      transform: translateY(-1px);
+    }
+
+    .button.primary {
+      border-color: var(--gold);
+      background: var(--gold);
+      color: #111;
+    }
+
+    .button.primary:hover { border-color: #e3c258; }
+
+    .features {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.75rem;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .features li {
+      padding: 1rem 1.1rem;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: rgba(23, 23, 23, 0.72);
+      color: var(--muted);
+      font-size: 0.92rem;
+      line-height: 1.5;
+    }
+
+    .features b {
+      display: block;
+      margin-bottom: 0.25rem;
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    footer {
+      margin-top: 2.2rem;
+      padding-top: 1.2rem;
+      border-top: 1px solid var(--line);
+      color: #737373;
+      text-align: center;
+      font-size: 0.85rem;
+      line-height: 1.6;
+    }
+
+    footer a { color: var(--muted); }
+
+    @media (max-width: 700px) {
+      main { padding-top: 1.6rem; }
+      header { align-items: flex-start; }
+      header img { width: 38px; height: 38px; }
+      .features { grid-template-columns: 1fr; }
+      .actions { flex-direction: column; }
+      .button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <img src="../assets/logo_star.png" alt="">
+      <div>
+        <h1>Seshat Archive</h1>
+        <p>Your Patreon library, beautifully organized.</p>
+      </div>
+    </header>
+
+    <div class="player">
+      <video controls playsinline preload="metadata" poster="../assets/readme/preview-poster.jpg">
+        <source src="../assets/readme/preview.mp4" type="video/mp4">
+        Your browser does not support the video tag.
+        <a href="../assets/readme/preview.mp4">Download the preview</a>.
+      </video>
+    </div>
+
+    <p class="intro">
+      A <strong>36-second tour</strong> of the gallery, channel pages, in-app playback,
+      search, and settings. Native Windows, local-first, no browser or server required.
+    </p>
+
+    <div class="actions">
+      <a class="button primary" href="https://github.com/idevslop/seshat-archive/releases/latest">Download for Windows</a>
+      <a class="button" href="https://github.com/idevslop/seshat-archive">View on GitHub</a>
+      <a class="button" href="../assets/readme/preview.mp4" download>Download MP4</a>
+    </div>
+
+    <ul class="features">
+      <li><b>Browse</b>Channel pages, thumbnails, categories, filters, and sorting.</li>
+      <li><b>Watch</b>In-app libmpv playback with seek, volume, captions, and fullscreen.</li>
+      <li><b>Archive</b>Download posts, convert HLS to MP4, and keep artwork cached locally.</li>
+    </ul>
+
+    <footer>
+      Free and open source for Windows 10/11.<br>
+      Built with Rust, egui, libmpv, and FFmpeg.
+    </footer>
+  </main>
+</body>
+</html>
