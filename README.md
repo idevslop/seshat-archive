@@ -16,6 +16,18 @@
   <img src="assets/readme/screens/grid-5.png" alt="Seshat Archive: welcome, gallery, appearance, and player screens" width="78%">
 </p>
 
+## Preview
+
+<p align="center">
+  <a href="assets/readme/preview.mp4">
+    <img src="assets/readme/preview-poster.jpg" alt="Play the Seshat Archive preview video" width="88%">
+  </a>
+</p>
+
+<p align="center">
+  <sub>36-second tour: gallery, channel pages, in-app playback, search, and settings. <a href="assets/readme/preview.mp4">Watch the MP4</a>.</sub>
+</p>
+
 ## What it does
 
 Seshat Archive turns exported Patreon folders into a local, searchable library — and can download new creators or posts into it. Everything runs natively: no browser, no server, no database.
