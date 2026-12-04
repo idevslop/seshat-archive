@@ -72,3 +72,7 @@ The binary is written to `target\release\SeshatArchive.exe`. Prebuilt binaries a
 - In-app playback is optional; add `libmpv-2.dll` under `%APPDATA%\SeshatArchive\tools\libmpv`.
 - The default archive root is `C:\Patreon`; set `PATREON_DIR` to use another folder.
 - Patreon's signed stream URLs expire. Convert HLS streams soon after downloading; the catalog and cached artwork keep working.
+
+## License
+
+Seshat Archive is released under the [MIT License](LICENSE).

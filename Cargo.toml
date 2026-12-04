@@ -3,6 +3,7 @@ name = "SeshatArchive"
 version = "0.1.2"
 edition = "2024"
 description = "Seshat Archive - a native desktop reader for exported Patreon channels"
+license = "MIT"
 
 [[bin]]
 name = "SeshatArchive"
