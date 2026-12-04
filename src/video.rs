@@ -231,7 +231,7 @@ impl MpvPlayer {
             ("audio-client-name", "Seshat Archive"),
             (
                 "demuxer-lavf-o",
-                "protocol_whitelist=file,http,https,tcp,tls,crypto,data",
+                "protocol_whitelist=[file,http,https,tcp,tls,crypto,data]",
             ),
             ("http-header-fields", "Referer: https://www.patreon.com/"),
         ] {

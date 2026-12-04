@@ -1,21 +1,52 @@
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, UNICODE_STRING};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    TerminateProcess,
+};
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: HANDLE,
+        information_class: u32,
+        information: *mut c_void,
+        information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
 
 pub struct BrowserSession {
     child: Child,
+    job: HANDLE,
     pub address: String,
 }
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        if !self.job.is_null() {
+            unsafe {
+                CloseHandle(self.job);
+            }
+        }
     }
 }
 
@@ -108,7 +139,27 @@ fn find_chrome() -> Option<PathBuf> {
             return Some(path);
         }
     }
+    for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(program_files) = std::env::var_os(variable) {
+            let candidate = PathBuf::from(program_files)
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let candidate = PathBuf::from(&local)
+            .join("Google")
+            .join("Chrome")
+            .join("Application")
+            .join("chrome.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
         let root = PathBuf::from(local).join("PuppeteerSharp").join("Chrome");
         if let Ok(entries) = fs::read_dir(root) {
             let mut versions = entries
@@ -125,15 +176,34 @@ fn find_chrome() -> Option<PathBuf> {
             }
         }
     }
-    for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
-        if let Some(program_files) = std::env::var_os(variable) {
-            let candidate = PathBuf::from(program_files)
-                .join("Google")
-                .join("Chrome")
-                .join("Application")
-                .join("chrome.exe");
-            if candidate.is_file() {
-                return Some(candidate);
+    None
+}
+
+fn find_headless_shell() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("CHROME_HEADLESS_SHELL_PATH") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let root = PathBuf::from(local)
+            .join("PuppeteerSharp")
+            .join("ChromeHeadlessShell");
+        if let Ok(entries) = fs::read_dir(root) {
+            let mut versions = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect::<Vec<_>>();
+            versions.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+            for version in versions {
+                let candidate = version
+                    .join("chrome-headless-shell-win64")
+                    .join("chrome-headless-shell.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -149,17 +219,177 @@ fn windows_no_console(command: &mut Command) {
     }
 }
 
+fn process_command_line(pid: u32) -> Option<String> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u8; 32 * 1024];
+    let mut length = 0u32;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            60,
+            buffer.as_mut_ptr() as *mut c_void,
+            buffer.len() as u32,
+            &mut length,
+        )
+    };
+    let command_line = if status >= 0 {
+        let unicode = unsafe { &*(buffer.as_ptr() as *const UNICODE_STRING) };
+        if unicode.Buffer.is_null() || unicode.Length == 0 {
+            None
+        } else {
+            let characters = unsafe {
+                std::slice::from_raw_parts(unicode.Buffer, (unicode.Length / 2) as usize)
+            };
+            Some(String::from_utf16_lossy(characters))
+        }
+    } else {
+        None
+    };
+    unsafe {
+        CloseHandle(process);
+    }
+    command_line
+}
+
+fn terminate_process(pid: u32) {
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            0,
+            pid,
+        )
+    };
+    if process.is_null() {
+        return;
+    }
+    unsafe {
+        TerminateProcess(process, 0);
+        CloseHandle(process);
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return false;
+    }
+    let mut exit_code = 0u32;
+    let queried = unsafe { GetExitCodeProcess(process, &mut exit_code) };
+    unsafe {
+        CloseHandle(process);
+    }
+    queried != 0 && exit_code == 259
+}
+
+fn terminate_process_tree(pid: u32) {
+    let mut command = Command::new("taskkill");
+    command
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    windows_no_console(&mut command);
+    match command.status() {
+        Ok(status) if status.success() => {}
+        _ => terminate_process(pid),
+    }
+}
+
+fn cleanup_stale_headless() -> bool {
+    let profile_path = profile_dir();
+    let profile = profile_path.to_string_lossy().to_lowercase();
+    if profile.is_empty() {
+        return false;
+    }
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    let mut killed = Vec::new();
+    while has_entry {
+        let name_length = entry
+            .szExeFile
+            .iter()
+            .position(|character| *character == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..name_length]);
+        let is_headless_shell = name.eq_ignore_ascii_case("chrome-headless-shell.exe");
+        let is_chrome = name.eq_ignore_ascii_case("chrome.exe");
+        if is_headless_shell || is_chrome {
+            if let Some(command_line) = process_command_line(entry.th32ProcessID) {
+                let command_line = command_line.to_lowercase();
+                if command_line.contains(&profile)
+                    && (is_headless_shell || command_line.contains("--headless"))
+                {
+                    terminate_process_tree(entry.th32ProcessID);
+                    killed.push(entry.th32ProcessID);
+                }
+            }
+        }
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    if killed.is_empty() {
+        return false;
+    }
+    for pid in killed {
+        for _ in 0..40 {
+            if !process_alive(pid) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = fs::remove_file(profile_path.join("DevToolsActivePort"));
+    let _ = fs::remove_file(profile_path.join("lockfile"));
+    true
+}
+
+fn create_job() -> HANDLE {
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return job;
+        }
+        let mut information: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &information as *const _ as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if configured == 0 {
+            CloseHandle(job);
+            return std::ptr::null_mut();
+        }
+        job
+    }
+}
+
 pub fn start_headless() -> Result<BrowserSession, String> {
     let profile = ensure_profile()?;
-    let chrome = find_chrome().ok_or_else(|| {
+    let _ = cleanup_stale_headless();
+    let headless_shell = find_headless_shell();
+    let is_headless_shell = headless_shell.is_some();
+    let chrome = headless_shell.or_else(find_chrome).ok_or_else(|| {
         "Chrome was not found. Run PatreonDownloader once or install Google Chrome.".to_owned()
     })?;
     let port_file = profile.join("DevToolsActivePort");
     let _ = fs::remove_file(&port_file);
 
     let mut command = Command::new(&chrome);
+    if !is_headless_shell {
+        command.arg("--headless=new").arg("--no-startup-window");
+    }
     command
-        .arg("--headless=new")
         .arg("--remote-debugging-port=0")
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
@@ -178,6 +408,16 @@ pub fn start_headless() -> Result<BrowserSession, String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("Could not start background Chrome: {error}"))?;
+    let mut job = create_job();
+    if !job.is_null() {
+        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) };
+        if assigned == 0 {
+            unsafe {
+                CloseHandle(job);
+            }
+            job = std::ptr::null_mut();
+        }
+    }
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
@@ -187,6 +427,7 @@ pub fn start_headless() -> Result<BrowserSession, String> {
                 if let Ok(port) = port.trim().parse::<u16>() {
                     return Ok(BrowserSession {
                         child,
+                        job,
                         address: format!("ws://127.0.0.1:{port}{}", path.trim()),
                     });
                 }
@@ -198,11 +439,19 @@ pub fn start_headless() -> Result<BrowserSession, String> {
         thread::sleep(Duration::from_millis(100));
     }
     let _ = child.kill();
+    if !job.is_null() {
+        unsafe {
+            CloseHandle(job);
+        }
+    }
     Err("Background Chrome did not start in time.".to_owned())
 }
 
 pub fn open_login() -> Result<(), String> {
     let profile = ensure_profile()?;
+    if cleanup_stale_headless() {
+        thread::sleep(Duration::from_millis(200));
+    }
     let chrome = find_chrome().ok_or_else(|| {
         "Chrome was not found. Install Google Chrome or run PatreonDownloader once.".to_owned()
     })?;
@@ -427,6 +676,10 @@ pub fn saved_login_state() -> Result<bool, String> {
     result.map(|count| count > 0)
 }
 
-pub fn has_saved_login() -> bool {
-    saved_login_state().unwrap_or(false)
+pub fn start_saved_login_check() -> Receiver<Result<bool, String>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(saved_login_state());
+    });
+    receiver
 }

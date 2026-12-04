@@ -646,6 +646,7 @@ struct SeshatApp {
     download_convert: bool,
     patreon_signed_in: bool,
     patreon_status_checked: Instant,
+    patreon_login_check: Option<Receiver<Result<bool, String>>>,
     update_check: Option<Receiver<Result<Option<update::ReleaseInfo>, String>>>,
     update_checking: bool,
     update_manual: bool,
@@ -830,8 +831,9 @@ impl SeshatApp {
             ffmpeg_exe: downloader::find_ffmpeg(),
             download_url: String::new(),
             download_convert: true,
-            patreon_signed_in: browser::has_saved_login(),
+            patreon_signed_in: false,
             patreon_status_checked: Instant::now(),
+            patreon_login_check: Some(browser::start_saved_login_check()),
             update_check,
             update_checking: true,
             update_manual: false,
@@ -2522,17 +2524,43 @@ impl SeshatApp {
         }
     }
 
+    fn poll_patreon_login(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.patreon_login_check.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.patreon_login_check = None;
+                self.patreon_status_checked = Instant::now();
+                if let Ok(signed_in) = result {
+                    self.patreon_signed_in = signed_in;
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.patreon_login_check = None;
+                self.patreon_status_checked = Instant::now();
+            }
+        }
+    }
+
     fn download_modal(&mut self, ctx: &egui::Context) {
         if !self.download_open {
             return;
         }
-        if self.patreon_status_checked.elapsed() >= Duration::from_secs(1) {
+        if self.patreon_login_check.is_none()
+            && self.patreon_status_checked.elapsed() >= Duration::from_secs(5)
+        {
             self.patreon_status_checked = Instant::now();
-            if let Ok(signed_in) = browser::saved_login_state() {
-                self.patreon_signed_in = signed_in;
-            }
+            self.patreon_login_check = Some(browser::start_saved_login_check());
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
+        ctx.request_repaint_after(if self.patreon_login_check.is_some() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(5)
+        });
         let reset_scroll = self.download_scroll_reset;
         self.download_scroll_reset = false;
 
@@ -2547,25 +2575,24 @@ impl SeshatApp {
         let modal_width = (content.width() - 80.0).clamp(420.0, 820.0);
         let body_height = (content.height() - 190.0).clamp(260.0, 640.0);
 
-        let channels: Vec<(String, String, String, usize)> = self
-            .catalog
-            .channels
-            .iter()
-            .map(|channel| {
-                let posts = self
-                    .catalog
-                    .posts
-                    .iter()
-                    .filter(|post| post.channel_id == channel.id)
-                    .count();
-                (
-                    channel.id.clone(),
-                    channel.name.clone(),
-                    channel.handle.clone(),
-                    posts,
-                )
-            })
-            .collect();
+        let channels: Vec<(String, String, String, usize)> = {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for post in &self.catalog.posts {
+                *counts.entry(post.channel_id.as_str()).or_default() += 1;
+            }
+            self.catalog
+                .channels
+                .iter()
+                .map(|channel| {
+                    (
+                        channel.id.clone(),
+                        channel.name.clone(),
+                        channel.handle.clone(),
+                        counts.get(channel.id.as_str()).copied().unwrap_or(0),
+                    )
+                })
+                .collect()
+        };
 
         let mut close = false;
         let mut install = None;
@@ -4473,12 +4500,13 @@ impl SeshatApp {
                         player.frame(ui.ctx(), rect.size(), ui.ctx().pixels_per_point())
                     });
                     if let Some(texture) = frame {
-                        ui.painter().image(
+                        egui::Image::from_texture(egui::load::SizedTexture::new(
                             texture,
-                            rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                            rect.size(),
+                        ))
+                        .fit_to_exact_size(rect.size())
+                        .corner_radius(14.0)
+                        .paint_at(ui, rect);
                     }
                     self.video_overlay(ui, rect, false);
                     ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -5133,6 +5161,7 @@ impl eframe::App for SeshatApp {
             }
         }
         self.refresh_display_required();
+        self.poll_patreon_login(&ctx);
         if !self.startup_updates_started {
             self.startup_updates_started = true;
             self.enqueue_auto_updates(false);
