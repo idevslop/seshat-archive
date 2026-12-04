@@ -2017,6 +2017,25 @@ impl SeshatApp {
                                     ).wrap());
                                     ui.add_space(12.0);
                                     ui.separator();
+                                    ui.add_space(12.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Support the project").size(13.0).strong(),
+                                    ));
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "If Seshat has been useful, crypto tips are welcome. No account, no subscription.",
+                                        )
+                                        .size(11.5)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    ui.add_space(6.0);
+                                    if ui.link("zaps.bio/support/xSx1dS").clicked() {
+                                        ctx.open_url(OpenUrl::new_tab(
+                                            "https://zaps.bio/support/xSx1dS",
+                                        ));
+                                    }
+                                    ui.add_space(12.0);
+                                    ui.separator();
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.add(egui::Label::new(

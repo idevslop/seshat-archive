@@ -78,6 +78,10 @@ The binary is written to `target\release\SeshatArchive.exe`. Prebuilt binaries a
 - The default archive root is `C:\Patreon`; set `PATREON_DIR` to use another folder.
 - Patreon's signed stream URLs expire. Convert HLS streams soon after downloading; the catalog and cached artwork keep working.
 
+## Support
+
+If Seshat has been useful, crypto tips are welcome: [zaps.bio/support/xSx1dS](https://zaps.bio/support/xSx1dS).
+
 ## License
 
 Seshat Archive is released under the [MIT License](LICENSE).
