@@ -855,20 +855,28 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
     }
 
     generate_card_thumbs(&thumb_jobs);
+    let thumb_paths = thumb_jobs
+        .iter()
+        .map(|(id, _, destination)| (id.as_str(), destination))
+        .collect::<HashMap<_, _>>();
     for post in &mut posts {
-        if let Some((_, _, destination)) = thumb_jobs.iter().find(|(id, _, _)| id == &post.id) {
+        if let Some(destination) = thumb_paths.get(post.id.as_str()) {
             if destination.is_file() {
-                let thumb = Some(ImageSource::Local(destination.clone()));
+                let thumb = Some(ImageSource::Local((*destination).clone()));
                 post.thumb = thumb.clone();
                 post.poster = thumb;
             }
         }
     }
     generate_gallery_thumbs(&gallery_jobs);
+    let gallery_paths = gallery_jobs
+        .iter()
+        .map(|(id, _, destination)| (id.as_str(), destination))
+        .collect::<HashMap<_, _>>();
     for post in &mut posts {
-        if let Some((_, _, destination)) = gallery_jobs.iter().find(|(id, _, _)| id == &post.id) {
+        if let Some(destination) = gallery_paths.get(post.id.as_str()) {
             if destination.is_file() {
-                post.gallery = Some(ImageSource::Local(destination.clone()));
+                post.gallery = Some(ImageSource::Local((*destination).clone()));
             }
         }
     }
@@ -1014,5 +1022,5 @@ pub fn load_catalog(data_dir: &Path, cache_dir: &Path) -> Result<Catalog, String
         posts.len()
     );
 
-    Ok(Catalog { channels, posts })
+    Ok(Catalog::new(channels, posts))
 }

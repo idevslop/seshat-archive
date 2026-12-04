@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use url::Url;
@@ -113,15 +114,40 @@ impl Post {
 pub struct Catalog {
     pub channels: Vec<Channel>,
     pub posts: Vec<Post>,
+    channel_index: HashMap<String, usize>,
+    post_index: HashMap<String, usize>,
 }
 
 impl Catalog {
+    pub fn new(channels: Vec<Channel>, posts: Vec<Post>) -> Self {
+        let channel_index = channels
+            .iter()
+            .enumerate()
+            .map(|(index, channel)| (channel.id.clone(), index))
+            .collect();
+        let post_index = posts
+            .iter()
+            .enumerate()
+            .map(|(index, post)| (post.id.clone(), index))
+            .collect();
+        Self {
+            channels,
+            posts,
+            channel_index,
+            post_index,
+        }
+    }
+
     pub fn channel(&self, id: &str) -> Option<&Channel> {
-        self.channels.iter().find(|channel| channel.id == id)
+        self.channel_index
+            .get(id)
+            .and_then(|index| self.channels.get(*index))
     }
 
     pub fn post(&self, id: &str) -> Option<&Post> {
-        self.posts.iter().find(|post| post.id == id)
+        self.post_index
+            .get(id)
+            .and_then(|index| self.posts.get(*index))
     }
 
     pub fn channel_for_post(&self, post: &Post) -> Option<&Channel> {

@@ -480,7 +480,7 @@ impl MpvPlayer {
         if update & RENDER_UPDATE_FRAME != 0 || self.force_render {
             let length = width * height * 4;
             let mut size = [width as c_int, height as c_int];
-            let format = b"rgb0\0";
+            let format = b"rgba\0";
             let mut stride = width * 4;
             let pixels = unsafe { self.buffer.as_mut_ptr().add(self.buffer_offset) };
             let mut params = [
@@ -508,10 +508,7 @@ impl MpvPlayer {
             let code = unsafe { (self.library.render)(self.render, params.as_mut_ptr()) };
             if code >= 0 {
                 self.force_render = false;
-                let frame = &mut self.buffer[self.buffer_offset..self.buffer_offset + length];
-                for pixel in frame.chunks_exact_mut(4) {
-                    pixel[3] = 255;
-                }
+                let frame = &self.buffer[self.buffer_offset..self.buffer_offset + length];
                 let image = egui::ColorImage::from_rgba_unmultiplied([width, height], frame);
                 if let Some(texture) = self.texture.as_mut() {
                     texture.set(image, egui::TextureOptions::LINEAR);

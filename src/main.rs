@@ -13,6 +13,7 @@ mod watch_state;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -342,6 +343,14 @@ fn directory_size(path: &Path) -> u64 {
         .sum()
 }
 
+fn start_directory_size_check(path: PathBuf) -> Receiver<u64> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(directory_size(&path));
+    });
+    receiver
+}
+
 fn clear_cached_images(cache_dir: &Path) -> Result<(), String> {
     let entries =
         fs::read_dir(cache_dir).map_err(|error| format!("Could not read cache folder: {error}"))?;
@@ -626,6 +635,12 @@ struct UpdateTask {
     message: String,
 }
 
+struct WatchViewData {
+    post: Post,
+    channel: Option<Channel>,
+    up_next: Vec<Post>,
+}
+
 struct SeshatApp {
     catalog: Catalog,
     data_dir: PathBuf,
@@ -691,7 +706,11 @@ struct SeshatApp {
     auto_update_channels: HashSet<String>,
     delete_channel: Option<String>,
     watch_state: WatchState,
+    watch_view_cache: Option<Arc<WatchViewData>>,
     last_progress_save: Instant,
+    cache_size: u64,
+    cache_size_check: Option<Receiver<u64>>,
+    cache_size_checked: Instant,
     logo_star: egui::TextureHandle,
     logo_full: egui::TextureHandle,
     github_mark: egui::TextureHandle,
@@ -883,7 +902,13 @@ impl SeshatApp {
             auto_update_channels: saved.auto_update.into_iter().collect(),
             delete_channel: None,
             watch_state: WatchState::load(),
+            watch_view_cache: None,
             last_progress_save: Instant::now(),
+            cache_size: 0,
+            cache_size_check: None,
+            cache_size_checked: Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now),
             logo_star,
             logo_full,
             github_mark,
@@ -987,6 +1012,7 @@ impl SeshatApp {
                 let posts = catalog.posts.len();
                 self.catalog = catalog;
                 self.category_cache.clear();
+                self.watch_view_cache = None;
                 self.error = None;
                 if announce {
                     self.notify(format!(
@@ -1867,6 +1893,15 @@ impl SeshatApp {
                                     }
                                 }
                                 SettingsTab::Cache => {
+                                    if self.cache_size_check.is_none()
+                                        && self.cache_size_checked.elapsed()
+                                            >= Duration::from_secs(30)
+                                    {
+                                        self.cache_size_checked = Instant::now();
+                                        self.cache_size_check = Some(
+                                            start_directory_size_check(self.cache_dir.clone()),
+                                        );
+                                    }
                                     settings_header(ui, SettingsTab::Cache, &visuals);
                                     ui.add_space(10.0);
                                     ui.add(egui::Label::new(
@@ -1886,8 +1921,7 @@ impl SeshatApp {
                                     ui.add(egui::Label::new(
                                         RichText::new(format!(
                                             "Size: {:.1} MB",
-                                            directory_size(&self.cache_dir) as f64
-                                                / (1024.0 * 1024.0)
+                                            self.cache_size as f64 / (1024.0 * 1024.0)
                                         ))
                                         .size(12.0)
                                         .color(visuals.weak_text_color()),
@@ -2113,7 +2147,12 @@ impl SeshatApp {
         }
         if clear_cache {
             match clear_cached_images(&self.cache_dir) {
-                Ok(()) => self.notify("Cached images cleared"),
+                Ok(()) => {
+                    self.cache_size = 0;
+                    self.cache_size_check = None;
+                    self.cache_size_checked = Instant::now();
+                    self.notify("Cached images cleared");
+                }
                 Err(error) => self.notify(error),
             }
         }
@@ -2642,6 +2681,28 @@ impl SeshatApp {
             });
             self.notify(format!("Checking {} for new releases...", channel.name));
             return;
+        }
+    }
+
+    fn poll_cache_size(&mut self, ctx: &egui::Context) {
+        let result = self
+            .cache_size_check
+            .as_ref()
+            .map(|receiver| receiver.try_recv());
+        match result {
+            Some(Ok(size)) => {
+                self.cache_size = size;
+                self.cache_size_check = None;
+                self.cache_size_checked = Instant::now();
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.cache_size_check = None;
+                self.cache_size_checked = Instant::now();
+            }
+            Some(Err(TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            None => {}
         }
     }
 
@@ -4706,7 +4767,7 @@ impl SeshatApp {
             .floor()
             .max(300.0);
 
-        let channels = self.catalog.channels.clone();
+        let channels = &self.catalog.channels;
         let mut next_view = None;
         egui::Grid::new("channel-grid")
             .num_columns(columns)
@@ -4719,7 +4780,6 @@ impl SeshatApp {
                         .iter()
                         .filter(|post| post.channel_id == channel.id)
                         .take(4)
-                        .cloned()
                         .collect::<Vec<_>>();
                     if channel_card(ui, channel, &latest, card_width) {
                         next_view = Some(View::Channel(channel.id.clone()));
@@ -4854,26 +4914,50 @@ impl SeshatApp {
         }
     }
 
+    fn watch_view_data(&mut self, post_id: &str) -> Option<Arc<WatchViewData>> {
+        if let Some(data) = self
+            .watch_view_cache
+            .as_ref()
+            .filter(|data| data.post.id == post_id)
+        {
+            return Some(data.clone());
+        }
+        let post = self.catalog.post(post_id)?.clone();
+        let channel = self.catalog.channel_for_post(&post).cloned();
+        let up_next = if post.kind == PostKind::Image {
+            Vec::new()
+        } else {
+            self.catalog
+                .posts
+                .iter()
+                .filter(|item| {
+                    item.channel_id == post.channel_id && item.has_video() && item.id != post.id
+                })
+                .take(12)
+                .cloned()
+                .collect()
+        };
+        let data = Arc::new(WatchViewData {
+            post,
+            channel,
+            up_next,
+        });
+        self.watch_view_cache = Some(data.clone());
+        Some(data)
+    }
+
     fn watch_view(&mut self, ui: &mut Ui, post_id: &str) {
-        let Some(post) = self.catalog.post(post_id).cloned() else {
+        let Some(data) = self.watch_view_data(post_id) else {
             ui.label("That post is no longer in the archive.");
             return;
         };
-        let channel = self.catalog.channel_for_post(&post).cloned();
+        let post = &data.post;
+        let channel = data.channel.as_ref();
         if post.kind == PostKind::Image {
-            self.image_view(ui, &post, channel.as_ref());
+            self.image_view(ui, post, channel);
             return;
         }
-        let up_next = self
-            .catalog
-            .posts
-            .iter()
-            .filter(|item| {
-                item.channel_id == post.channel_id && item.has_video() && item.id != post.id
-            })
-            .take(12)
-            .cloned()
-            .collect::<Vec<_>>();
+        let up_next = &data.up_next;
 
         let width = ui.available_width();
         let stacked = width < 720.0;
@@ -5001,7 +5085,7 @@ impl SeshatApp {
                             });
                         });
                         ui.add_space(8.0);
-                        for item in &up_next {
+                        for item in up_next {
                             let item_channel = self.catalog.channel_for_post(item);
                             let action = side_card(
                                 ui,
@@ -5027,7 +5111,7 @@ impl SeshatApp {
                 RichText::new("Up next").size(18.0).strong(),
             ));
             ui.add_space(8.0);
-            for item in &up_next {
+            for item in up_next {
                 let item_channel = self.catalog.channel_for_post(item);
                 let action = side_card(
                     ui,
@@ -5919,6 +6003,7 @@ impl eframe::App for SeshatApp {
         self.refresh_display_required();
         self.tick_watch_progress();
         self.poll_patreon_login(&ctx);
+        self.poll_cache_size(&ctx);
         if !self.startup_updates_started {
             self.startup_updates_started = true;
             self.enqueue_auto_updates(false);
@@ -7677,7 +7762,7 @@ fn post_card(
     }
 }
 
-fn channel_card(ui: &mut Ui, channel: &Channel, latest: &[Post], width: f32) -> bool {
+fn channel_card(ui: &mut Ui, channel: &Channel, latest: &[&Post], width: f32) -> bool {
     let height = 330.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let painter = ui.painter();
