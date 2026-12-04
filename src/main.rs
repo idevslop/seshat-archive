@@ -4438,13 +4438,24 @@ impl SeshatApp {
             });
         });
         ui.add_space(9.0);
+        let images = self.filter == Filter::Images;
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(section).size(20.0).strong()));
+            ui.add(egui::Label::new(
+                RichText::new(if images { "Images" } else { section })
+                    .size(20.0)
+                    .strong(),
+            ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add(egui::Label::new(
                     RichText::new(format!(
                         "{count} {}",
-                        if count == 1 { "post" } else { "posts" }
+                        if images {
+                            if count == 1 { "image" } else { "images" }
+                        } else if count == 1 {
+                            "post"
+                        } else {
+                            "posts"
+                        }
                     ))
                     .size(12.0)
                     .color(ui.visuals().weak_text_color()),
@@ -4481,6 +4492,11 @@ impl SeshatApp {
                         ));
                     });
                 });
+            return;
+        }
+
+        if self.filter == Filter::Images && posts.iter().all(|post| post.kind == PostKind::Image) {
+            self.render_image_gallery(ui, posts, open);
             return;
         }
 
@@ -4550,6 +4566,91 @@ impl SeshatApp {
                 ui.add_space(remaining as f32 * row_stride);
             }
         });
+    }
+
+    fn render_image_gallery(&self, ui: &mut Ui, posts: &[&Post], open: &mut Option<String>) {
+        let width = ui.available_width();
+        let gap = 12.0;
+        let min_column = 300.0;
+        let columns = (((width + gap) / (min_column + gap)).floor() as usize).clamp(2, 4);
+        let column_width =
+            ((width - gap * columns.saturating_sub(1) as f32) / columns as f32).max(180.0);
+        let origin = ui.cursor().min;
+        let mut heights = vec![0.0f32; columns];
+        let mut tiles = Vec::with_capacity(posts.len());
+        for post in posts {
+            let column = heights
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            let aspect = if post.width > 0 && post.height > 0 {
+                post.width as f32 / post.height as f32
+            } else {
+                4.0 / 3.0
+            }
+            .clamp(0.55, 2.4);
+            let tile_height = (column_width / aspect).round().max(120.0);
+            let position = Pos2::new(
+                origin.x + column as f32 * (column_width + gap),
+                origin.y + heights[column],
+            );
+            tiles.push((
+                *post,
+                Rect::from_min_size(position, Vec2::new(column_width, tile_height)),
+            ));
+            heights[column] += tile_height + gap;
+        }
+        let total_height = (heights.iter().copied().fold(0.0f32, f32::max) - gap).max(1.0);
+        let _ = ui.allocate_exact_size(Vec2::new(width, total_height), Sense::hover());
+        let clip = ui.clip_rect();
+        for (post, tile) in tiles {
+            if tile.bottom() < clip.top() || tile.top() > clip.bottom() {
+                continue;
+            }
+            let response = ui.interact(
+                tile,
+                ui.scope_id().with(("gallery", post.id.as_str())),
+                Sense::click(),
+            );
+            let source = post
+                .gallery
+                .as_ref()
+                .or(post.image.as_ref())
+                .or(post.thumb.as_ref());
+            if let Some(source) = source {
+                paint_image(ui, tile, source, 10.0);
+            } else {
+                ui.painter()
+                    .rect_filled(tile, 10.0, fallback_color(&post.id));
+            }
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_stroke(
+                    tile,
+                    10.0,
+                    Stroke::new(1.5, ui.visuals().hyperlink_color),
+                    StrokeKind::Inside,
+                );
+                let caption = Rect::from_min_max(
+                    Pos2::new(tile.left() + 8.0, tile.bottom() - 38.0),
+                    Pos2::new(tile.right() - 8.0, tile.bottom() - 8.0),
+                );
+                ui.painter()
+                    .rect_filled(caption, 7.0, Color32::from_black_alpha(165));
+                ui.painter().text(
+                    Pos2::new(caption.left() + 8.0, caption.center().y),
+                    Align2::LEFT_CENTER,
+                    truncate(&post.title, 34),
+                    FontId::proportional(11.5),
+                    Color32::WHITE,
+                );
+            }
+            if response.clicked() {
+                *open = Some(post.id.clone());
+            }
+        }
     }
 
     fn channels_view(&mut self, ui: &mut Ui) {
@@ -4635,12 +4736,130 @@ impl SeshatApp {
         }
     }
 
+    fn image_view(&mut self, ui: &mut Ui, post: &Post, channel: Option<&Channel>) {
+        let mut next_view = None;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if let Some(channel) = channel {
+                if ui.link(RichText::new(&channel.name).size(12.0)).clicked() {
+                    next_view = Some(View::Channel(channel.id.clone()));
+                }
+                ui.add(egui::Label::new(
+                    RichText::new("/")
+                        .size(12.0)
+                        .color(ui.visuals().weak_text_color()),
+                ));
+            }
+            ui.add(egui::Label::new(
+                RichText::new("Image")
+                    .size(12.0)
+                    .color(ui.visuals().weak_text_color()),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(egui::Label::new(
+                    RichText::new(date_label(&post.published_at))
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                ));
+            });
+        });
+        ui.add_space(10.0);
+
+        let width = ui.available_width();
+        let max_height = (ui.ctx().viewport_rect().height() - 270.0).clamp(300.0, 900.0);
+        let (source_width, source_height) = if post.width > 0 && post.height > 0 {
+            (post.width as f32, post.height as f32)
+        } else {
+            (4.0, 3.0)
+        };
+        let scale = (width / source_width).min(max_height / source_height);
+        let image_size = Vec2::new(
+            (source_width * scale).max(1.0),
+            (source_height * scale).max(1.0),
+        );
+        let (stage, _) =
+            ui.allocate_exact_size(Vec2::new(width, image_size.y.max(220.0)), Sense::hover());
+        ui.painter()
+            .rect_filled(stage, 16.0, Color32::from_rgb(10, 10, 10));
+        let image_rect = Rect::from_center_size(stage.center(), image_size);
+        if let Some(image) = post
+            .image
+            .as_ref()
+            .or(post.gallery.as_ref())
+            .or(post.thumb.as_ref())
+        {
+            paint_image(ui, image_rect, image, 12.0);
+        } else {
+            ui.painter()
+                .rect_filled(image_rect, 12.0, fallback_color(&post.id));
+        }
+
+        ui.add_space(18.0);
+        ui.add(egui::Label::new(
+            RichText::new(&post.title).size(26.0).strong(),
+        ));
+        ui.add_space(9.0);
+        ui.horizontal(|ui| {
+            if let Some(channel) = channel {
+                let (avatar_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(38.0, 38.0), Sense::hover());
+                paint_avatar(ui, avatar_rect, channel);
+                ui.vertical(|ui| {
+                    if ui
+                        .link(RichText::new(&channel.name).size(14.0).strong())
+                        .clicked()
+                    {
+                        next_view = Some(View::Channel(channel.id.clone()));
+                    }
+                    ui.add(egui::Label::new(
+                        RichText::new(format!("{} patrons", format_count(channel.patron_count)))
+                            .size(11.5)
+                            .color(ui.visuals().weak_text_color()),
+                    ));
+                });
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !post.patreon_url.is_empty() && ui.button("View on Patreon").clicked() {
+                    ui.ctx()
+                        .open_url(OpenUrl::new_tab(post.patreon_url.clone()));
+                }
+            });
+        });
+
+        if !post.description.is_empty() {
+            ui.add_space(14.0);
+            Frame::NONE
+                .fill(ui.visuals().widgets.inactive.bg_fill)
+                .corner_radius(12.0)
+                .inner_margin(Margin::symmetric(18, 15))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if !post.episode_label.is_empty() {
+                            chip(ui, &post.episode_label);
+                        }
+                        chip(ui, PostKind::Image.label());
+                    });
+                    ui.add_space(7.0);
+                    ui.add(egui::Label::new(RichText::new(&post.description).size(14.0)).wrap());
+                });
+        }
+
+        if let Some(view) = next_view {
+            self.set_view(view);
+        }
+    }
+
     fn watch_view(&mut self, ui: &mut Ui, post_id: &str) {
         let Some(post) = self.catalog.post(post_id).cloned() else {
             ui.label("That post is no longer in the archive.");
             return;
         };
         let channel = self.catalog.channel_for_post(&post).cloned();
+        if post.kind == PostKind::Image {
+            self.image_view(ui, &post, channel.as_ref());
+            return;
+        }
         let up_next = self
             .catalog
             .posts
@@ -4828,32 +5047,6 @@ impl SeshatApp {
     }
 
     fn watch_media(&mut self, ui: &mut Ui, post: &Post) -> bool {
-        if post.kind == PostKind::Image {
-            let width = ui.available_width();
-            if let Some(image) = &post.image {
-                let (source_width, source_height) = if post.width > 0 && post.height > 0 {
-                    (post.width as f32, post.height as f32)
-                } else {
-                    (16.0, 9.0)
-                };
-                let max_height = 520.0;
-                let scale = (width / source_width).min(max_height / source_height);
-                let image_size = Vec2::new(source_width * scale, source_height * scale);
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(width, image_size.y.max(1.0)), Sense::hover());
-                if let Some(poster) = &post.poster {
-                    paint_image(ui, rect, poster, 14.0);
-                    ui.painter()
-                        .rect_filled(rect, 14.0, Color32::from_black_alpha(28));
-                } else {
-                    ui.painter().rect_filled(rect, 14.0, Color32::BLACK);
-                }
-                let destination = Rect::from_center_size(rect.center(), image_size);
-                paint_image(ui, destination, image, 14.0);
-            }
-            return false;
-        }
-
         let width = ui.available_width();
         let height = (width * 9.0 / 16.0).round();
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());

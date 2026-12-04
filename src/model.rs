@@ -69,6 +69,7 @@ pub struct Post {
     pub thumb: Option<ImageSource>,
     pub poster: Option<ImageSource>,
     pub image: Option<ImageSource>,
+    pub gallery: Option<ImageSource>,
     pub video_path: Option<PathBuf>,
     pub description: String,
     pub search_text: String,

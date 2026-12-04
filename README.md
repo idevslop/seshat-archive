@@ -25,7 +25,7 @@ https://github.com/user-attachments/assets/159923ed-e907-4899-9084-25e8c2664d87
 
 Seshat Archive turns exported Patreon folders into a local, searchable library — and can download new creators or posts into it. Everything runs natively: no browser, no server, no database.
 
-- **Browse** — every channel folder becomes a channel page with banners, cards, search, post filters, auto-discovered categories, and sorting.
+- **Browse** - every channel folder becomes a channel page with banners, cards, an image gallery, search, post filters, auto-discovered categories, and sorting.
 - **Download** — paste a creator or post URL, sign in to Patreon once, and Seshat fetches metadata and media with PatreonDownloader.
 - **Convert** — temporary HLS streams become permanent MP4 files, with available subtitles embedded via FFmpeg.
 - **Play** - in-app libmpv playback with resume, theater mode, and fullscreen, or in mpv, ffplay, or VLC.

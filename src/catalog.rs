@@ -410,6 +410,26 @@ fn generate_card_thumbs(jobs: &[(String, PathBuf, PathBuf)]) {
     });
 }
 
+fn generate_gallery_thumbs(jobs: &[(String, PathBuf, PathBuf)]) {
+    if jobs.is_empty() {
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(4)
+        .min(8);
+    let chunk = jobs.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for slice in jobs.chunks(chunk) {
+            scope.spawn(move || {
+                for (_, source, destination) in slice {
+                    let _ = ensure_gallery_image(source, destination);
+                }
+            });
+        }
+    });
+}
+
 fn ensure_display_image(source: &Path, destination: &Path) -> bool {
     if cache_is_current(source, destination) {
         return true;
@@ -434,6 +454,33 @@ fn ensure_display_image(source: &Path, destination: &Path) -> bool {
         image
     };
     display.save(destination).is_ok()
+}
+
+fn ensure_gallery_image(source: &Path, destination: &Path) -> bool {
+    if cache_is_current(source, destination) {
+        return true;
+    }
+    let Ok(reader) = image::ImageReader::open(source) else {
+        return false;
+    };
+    let Ok(reader) = reader.with_guessed_format() else {
+        return false;
+    };
+    let Ok(image) = reader.decode() else {
+        return false;
+    };
+    if let Some(parent) = destination.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let max = 720;
+    let image = if image.width() > max || image.height() > max {
+        image.resize(max, max, FilterType::Lanczos3)
+    } else {
+        image
+    };
+    save_jpeg_atomically(&image.to_rgba8(), destination)
 }
 
 fn source_or_remote(local: Option<&Path>, remote: &str) -> Option<ImageSource> {
@@ -624,6 +671,7 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
     );
     let mut posts = Vec::new();
     let mut thumb_jobs: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut gallery_jobs: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     for (post_id, raw_post) in raw_posts {
         let attrs = raw_post.get("attributes").unwrap_or(&Value::Null);
         let post_file = attrs.get("post_file").unwrap_or(&Value::Null);
@@ -727,6 +775,17 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
         } else {
             source_or_remote(None, &thumb_url)
         };
+        let gallery = if let Some(path) = &local_image_path {
+            let gallery_cache = cache_dir.join(format!("gallery_v1_{post_id}.jpg"));
+            if cache_is_current(path, &gallery_cache) {
+                Some(ImageSource::Local(gallery_cache))
+            } else {
+                gallery_jobs.push((post_id.clone(), path.clone(), gallery_cache));
+                image.clone()
+            }
+        } else {
+            image.clone()
+        };
 
         let title = {
             let title = get_str(attrs, "title");
@@ -780,6 +839,7 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
             thumb,
             poster,
             image,
+            gallery,
             video_path,
             description,
             search_text,
@@ -794,6 +854,14 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
                 let thumb = Some(ImageSource::Local(destination.clone()));
                 post.thumb = thumb.clone();
                 post.poster = thumb;
+            }
+        }
+    }
+    generate_gallery_thumbs(&gallery_jobs);
+    for post in &mut posts {
+        if let Some((_, _, destination)) = gallery_jobs.iter().find(|(id, _, _)| id == &post.id) {
+            if destination.is_file() {
+                post.gallery = Some(ImageSource::Local(destination.clone()));
             }
         }
     }
