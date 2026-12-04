@@ -43,6 +43,23 @@ const DARK_SURFACE: Color32 = Color32::from_rgb(33, 33, 33);
 const DARK_SURFACE_2: Color32 = Color32::from_rgb(42, 42, 42);
 const DEFAULT_DATA_DIR: &str = r"C:\Patreon";
 
+static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn write_ready_marker() {
+    if std::env::var_os("SESHAT_BENCH").is_none() {
+        return;
+    }
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        let folder = PathBuf::from(app_data).join("SeshatArchive");
+        let _ = fs::create_dir_all(&folder);
+        let elapsed = PROCESS_START
+            .get()
+            .map(|start| start.elapsed().as_millis())
+            .unwrap_or(0);
+        let _ = fs::write(folder.join("bench-ready.txt"), elapsed.to_string());
+    }
+}
+
 fn accent_color(name: &str) -> Color32 {
     ACCENT_OPTIONS
         .iter()
@@ -392,6 +409,7 @@ fn clear_resume_history(cache_dir: &Path) -> Result<(), String> {
 }
 
 fn main() -> eframe::Result<()> {
+    PROCESS_START.get_or_init(Instant::now);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
@@ -2706,6 +2724,7 @@ impl SeshatApp {
                 self.category_cache.clear();
                 self.watch_view_cache = None;
                 self.error = None;
+                write_ready_marker();
                 ctx.request_repaint();
             }
             Some(Ok(Err(error))) => {
