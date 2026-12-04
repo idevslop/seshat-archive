@@ -18,15 +18,8 @@
 
 ## Preview
 
-<p align="center">
-  <a href="assets/readme/preview.mp4">
-    <img src="assets/readme/preview-poster.jpg" alt="Play the Seshat Archive preview video" width="88%">
-  </a>
-</p>
+https://github.com/user-attachments/assets/159923ed-e907-4899-9084-25e8c2664d87
 
-<p align="center">
-  <sub>36-second tour: gallery, channel pages, in-app playback, and search. <a href="assets/readme/preview.mp4">Watch or download the preview</a></sub>
-</p>
 
 ## What it does
 
