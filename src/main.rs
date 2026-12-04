@@ -656,7 +656,6 @@ struct SeshatApp {
     display_required: bool,
     notice: Option<(String, Instant)>,
     error: Option<String>,
-    last_physical_width: f32,
     settings_open: bool,
     settings_tab: SettingsTab,
     download_open: bool,
@@ -849,7 +848,6 @@ impl SeshatApp {
             display_required: false,
             notice: None,
             error,
-            last_physical_width: 0.0,
             settings_open: false,
             settings_tab: SettingsTab::Library,
             download_open: false,
@@ -4577,7 +4575,7 @@ impl SeshatApp {
     fn render_image_gallery(&self, ui: &mut Ui, posts: &[&Post], open: &mut Option<String>) {
         let width = ui.available_width();
         let gap = 12.0;
-        let min_column = 300.0;
+        let min_column = 240.0;
         let columns = (((width + gap) / (min_column + gap)).floor() as usize).clamp(2, 4);
         let column_width =
             ((width - gap * columns.saturating_sub(1) as f32) / columns as f32).max(180.0);
@@ -4701,7 +4699,7 @@ impl SeshatApp {
         }
 
         let width = ui.available_width();
-        let min_card = 360.0;
+        let min_card = 300.0;
         let gap = 18.0;
         let columns = (((width + gap) / (min_card + gap)).floor() as usize).clamp(1, 3);
         let card_width = ((width - gap * (columns.saturating_sub(1)) as f32) / columns as f32)
@@ -4878,8 +4876,13 @@ impl SeshatApp {
             .collect::<Vec<_>>();
 
         let width = ui.available_width();
-        let stacked = width < 980.0;
-        let main_width = if stacked { width } else { width - 382.0 };
+        let stacked = width < 720.0;
+        let side_width = (width * 0.27).clamp(300.0, 380.0);
+        let main_width = if stacked {
+            width
+        } else {
+            width - side_width - 18.0
+        };
         let mut next_view = None;
         let mut play = false;
         let mut toggle_bookmark = false;
@@ -4976,10 +4979,10 @@ impl SeshatApp {
             if !stacked {
                 ui.add_space(18.0);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(364.0, 0.0),
+                    Vec2::new(side_width, 0.0),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ui.set_width(364.0);
+                        ui.set_width(side_width);
                         ui.horizontal(|ui| {
                             ui.add(egui::Label::new(
                                 RichText::new("Up next").size(18.0).strong(),
@@ -5004,7 +5007,7 @@ impl SeshatApp {
                                 ui,
                                 item,
                                 item_channel,
-                                364.0,
+                                side_width,
                                 self.watch_state.progress(&item.id),
                                 false,
                             );
@@ -5919,20 +5922,6 @@ impl eframe::App for SeshatApp {
         if !self.startup_updates_started {
             self.startup_updates_started = true;
             self.enqueue_auto_updates(false);
-        }
-        let physical_width = ctx.viewport_rect().width() * ctx.pixels_per_point();
-        if (physical_width - self.last_physical_width).abs() > 64.0 {
-            self.last_physical_width = physical_width;
-            let zoom: f32 = if physical_width >= 3000.0 {
-                1.5
-            } else if physical_width >= 2400.0 {
-                1.2
-            } else {
-                1.0
-            };
-            if (ctx.zoom_factor() - zoom).abs() > 0.01 {
-                ctx.set_zoom_factor(zoom);
-            }
         }
         let theme = if self.dark { Theme::Dark } else { Theme::Light };
         let bg = ctx.style_of(theme).visuals.panel_fill;
@@ -7808,7 +7797,12 @@ fn side_card(
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, ui.visuals().faint_bg_color);
 
-    let thumb_rect = Rect::from_min_size(rect.min + Vec2::new(5.0, 5.0), Vec2::new(136.0, 72.0));
+    let thumb_width = (width * 0.36).clamp(104.0, 136.0);
+    let thumb_height = (thumb_width * 72.0 / 136.0).round();
+    let thumb_rect = Rect::from_min_size(
+        rect.min + Vec2::new(5.0, (height - thumb_height) * 0.5),
+        Vec2::new(thumb_width, thumb_height),
+    );
     paint_thumb(ui, thumb_rect, post, channel);
     if let Some(fraction) = progress {
         let accent = ui.visuals().hyperlink_color;
@@ -7829,10 +7823,13 @@ fn side_card(
     }
 
     let text_x = thumb_rect.right() + 10.0;
+    let text_width = (rect.right() - text_x - 8.0).max(40.0);
+    let title_chars = (text_width / 6.2).max(8.0) as usize;
+    let name_chars = (text_width / 5.7).max(8.0) as usize;
     ui.painter().text(
         Pos2::new(text_x, rect.top() + 10.0),
         Align2::LEFT_TOP,
-        truncate(&post.title, 42),
+        truncate(&post.title, title_chars),
         FontId::proportional(13.0),
         ui.visuals().text_color(),
     );
@@ -7840,7 +7837,7 @@ fn side_card(
         ui.painter().text(
             Pos2::new(text_x, rect.top() + 33.0),
             Align2::LEFT_TOP,
-            &channel.name,
+            truncate(&channel.name, name_chars),
             FontId::proportional(11.0),
             ui.visuals().weak_text_color(),
         );
