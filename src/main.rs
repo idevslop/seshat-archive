@@ -643,6 +643,8 @@ struct SeshatApp {
     player_volume: f64,
     player_muted: bool,
     player_captions: bool,
+    player_caption_delay: f64,
+    caption_timing_open: bool,
     resume_playback: bool,
     embedded: Option<video::MpvPlayer>,
     video_fullscreen: bool,
@@ -834,6 +836,8 @@ impl SeshatApp {
             player_volume: 100.0,
             player_muted: false,
             player_captions: true,
+            player_caption_delay: 0.0,
+            caption_timing_open: false,
             resume_playback: saved.resume_playback.unwrap_or(true),
             embedded: None,
             video_fullscreen: false,
@@ -1120,6 +1124,7 @@ impl SeshatApp {
         self.save_current_progress();
         self.embedded = None;
         self.video_theater = false;
+        self.caption_timing_open = false;
         self.video_controls_opacity = 0.0;
         self.video_seek_preview = None;
         self.set_display_required(false);
@@ -1199,6 +1204,7 @@ impl SeshatApp {
                         resume_at,
                     ) {
                         Ok(player) => {
+                            player.set_caption_delay(self.player_caption_delay);
                             self.stop_video();
                             self.embedded = Some(player);
                             self.video_controls_opacity = 1.0;
@@ -5238,6 +5244,7 @@ impl SeshatApp {
         let mut toggle_captions = false;
         let mut toggle_theater = false;
         let mut toggle_fullscreen = false;
+        let mut caption_popup_rect: Option<Rect> = None;
         let mut seek_to: Option<f64> = None;
         let mut volume_to: Option<f64> = None;
 
@@ -5403,7 +5410,7 @@ impl SeshatApp {
             Pos2::new(volume_x + 143.0, row.center().y),
             Vec2::splat(36.0),
         );
-        if overlay_button(
+        let captions_response = overlay_button(
             ui,
             captions_rect,
             "video-cc",
@@ -5415,9 +5422,8 @@ impl SeshatApp {
             } else {
                 "Turn captions on"
             },
-        )
-        .clicked()
-        {
+        );
+        if captions_response.clicked() {
             toggle_captions = true;
         }
         if !fullscreen {
@@ -5472,12 +5478,93 @@ impl SeshatApp {
             toggle_fullscreen = true;
         }
 
+        if captions_response.hovered() || self.caption_timing_open {
+            let mut delay = self.player_caption_delay;
+            let popup_width = 236.0;
+            let popup_height = 130.0;
+            let position = Pos2::new(
+                (captions_rect.center().x - popup_width * 0.5)
+                    .clamp(rect.left() + 8.0, rect.right() - popup_width - 8.0),
+                (captions_rect.top() - popup_height - 10.0).max(rect.top() + 8.0),
+            );
+            let area = egui::Area::new(egui::Id::unique("caption-timing-popup"))
+                .fixed_pos(position)
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    Frame::NONE
+                        .fill(Color32::from_black_alpha(230))
+                        .corner_radius(10.0)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .stroke(Stroke::new(1.0, Color32::from_white_alpha(28)))
+                        .show(ui, |ui| {
+                            ui.set_width(popup_width - 24.0);
+                            ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+                            ui.spacing_mut().slider_width = popup_width - 48.0;
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Label::new(
+                                    RichText::new("Caption timing").size(12.0).strong(),
+                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!("{delay:+.1}s"))
+                                            .size(11.0)
+                                            .color(Color32::from_white_alpha(190)),
+                                    ));
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Slider::new(&mut delay, -10.0..=10.0)
+                                    .step_by(0.1)
+                                    .show_value(false),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("-0.5s").clicked() {
+                                    delay -= 0.5;
+                                }
+                                if ui.button("Reset").clicked() {
+                                    delay = 0.0;
+                                }
+                                if ui.button("+0.5s").clicked() {
+                                    delay += 0.5;
+                                }
+                            });
+                            ui.add(egui::Label::new(
+                                RichText::new("Positive delays captions.")
+                                    .size(9.5)
+                                    .color(Color32::from_white_alpha(145)),
+                            ));
+                        });
+                });
+            let popup_rect = area.response.rect;
+            caption_popup_rect = Some(popup_rect);
+            let popup_hovered = ui
+                .ctx()
+                .input(|input| input.pointer.hover_pos())
+                .is_some_and(|position| popup_rect.contains(position));
+            self.caption_timing_open = captions_response.hovered() || popup_hovered;
+            let delay = delay.clamp(-10.0, 10.0);
+            if (delay - self.player_caption_delay).abs() > 0.001 {
+                self.player_caption_delay = delay;
+                if let Some(player) = self.embedded.as_ref() {
+                    player.set_caption_delay(delay);
+                }
+                self.video_activity = now;
+            }
+        } else {
+            self.caption_timing_open = false;
+        }
+
         if inside {
             let click = ui
                 .ctx()
                 .input(|input| input.pointer.button_clicked(egui::PointerButton::Primary));
             if let Some(position) = pointer {
-                if click && !row.contains(position) {
+                if click
+                    && !row.contains(position)
+                    && !caption_popup_rect.is_some_and(|popup| popup.contains(position))
+                {
                     toggle_pause = true;
                     self.video_activity = now;
                 }

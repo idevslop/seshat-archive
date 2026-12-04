@@ -226,7 +226,6 @@ impl MpvPlayer {
             ("idle", "yes"),
             ("keep-open", "no"),
             ("hwdec", "no"),
-            ("video-timing-offset", "0"),
             ("osd-level", "0"),
             ("title", "Seshat Archive"),
             ("audio-client-name", "Seshat Archive"),
@@ -439,6 +438,10 @@ impl MpvPlayer {
 
     pub fn set_captions(&self, captions: bool) {
         self.set_flag("sub-visibility", captions);
+    }
+
+    pub fn set_caption_delay(&self, seconds: f64) {
+        self.set_double("sub-delay", seconds);
     }
 
     pub fn frame(
