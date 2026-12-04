@@ -343,6 +343,15 @@ fn directory_size(path: &Path) -> u64 {
         .sum()
 }
 
+fn start_catalog_load(data_dir: PathBuf, cache_dir: PathBuf) -> Receiver<Result<Catalog, String>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        downloader::cleanup_placeholders(&data_dir);
+        let _ = sender.send(catalog::load_catalog(&data_dir, &cache_dir));
+    });
+    receiver
+}
+
 fn start_directory_size_check(path: PathBuf) -> Receiver<u64> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -382,7 +391,53 @@ fn clear_resume_history(cache_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn acquire_single_instance() -> bool {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name = "Local\\SeshatArchive-SingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(183)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn acquire_single_instance() -> bool {
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn focus_existing_instance() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+
+    let title = "Seshat Archive"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    unsafe {
+        let window = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !window.is_null() {
+            ShowWindow(window, SW_RESTORE);
+            SetForegroundWindow(window);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn focus_existing_instance() {}
+
 fn main() -> eframe::Result<()> {
+    if !acquire_single_instance() {
+        focus_existing_instance();
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
@@ -643,6 +698,8 @@ struct WatchViewData {
 
 struct SeshatApp {
     catalog: Catalog,
+    catalog_loading: bool,
+    catalog_load: Option<Receiver<Result<Catalog, String>>>,
     data_dir: PathBuf,
     cache_dir: PathBuf,
     view: View,
@@ -814,13 +871,9 @@ impl SeshatApp {
 
         let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cache");
         let player = player::find_player_for(&player_pref);
-        downloader::cleanup_placeholders(&data_dir);
 
         let update_check = Some(update::start_check());
-        let (catalog, error) = match catalog::load_catalog(&data_dir, &cache_dir) {
-            Ok(catalog) => (catalog, None),
-            Err(error) => (Catalog::default(), Some(error)),
-        };
+        let catalog_load = Some(start_catalog_load(data_dir.clone(), cache_dir.clone()));
         let logo_star = load_logo_texture(
             &cc.egui_ctx,
             include_bytes!("../assets/logo_star.png"),
@@ -838,7 +891,9 @@ impl SeshatApp {
         );
 
         Self {
-            catalog,
+            catalog: Catalog::default(),
+            catalog_loading: true,
+            catalog_load,
             data_dir,
             cache_dir,
             view: View::Home,
@@ -866,7 +921,7 @@ impl SeshatApp {
             video_cursor_hidden: false,
             display_required: false,
             notice: None,
-            error,
+            error: None,
             settings_open: false,
             settings_tab: SettingsTab::Library,
             download_open: false,
@@ -2681,6 +2736,40 @@ impl SeshatApp {
             });
             self.notify(format!("Checking {} for new releases...", channel.name));
             return;
+        }
+    }
+
+    fn poll_catalog_load(&mut self, ctx: &egui::Context) {
+        let result = self
+            .catalog_load
+            .as_ref()
+            .map(|receiver| receiver.try_recv());
+        match result {
+            Some(Ok(Ok(catalog))) => {
+                self.catalog = catalog;
+                self.catalog_loading = false;
+                self.catalog_load = None;
+                self.category_cache.clear();
+                self.watch_view_cache = None;
+                self.error = None;
+                ctx.request_repaint();
+            }
+            Some(Ok(Err(error))) => {
+                self.catalog = Catalog::default();
+                self.catalog_loading = false;
+                self.catalog_load = None;
+                self.error = Some(error.clone());
+                self.notify(error);
+            }
+            Some(Err(TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.catalog_loading = false;
+                self.catalog_load = None;
+                self.notify("Could not finish loading the archive.");
+            }
+            None => {}
         }
     }
 
@@ -5854,6 +5943,26 @@ impl SeshatApp {
         });
     }
 
+    fn loading_view(&self, ui: &mut Ui) {
+        ui.add_space((ui.available_height() * 0.24).max(40.0));
+        ui.vertical_centered(|ui| {
+            let (logo_rect, _) = ui.allocate_exact_size(Vec2::new(78.0, 78.0), Sense::hover());
+            paint_texture_fit(ui, logo_rect, &self.logo_star);
+            ui.add_space(18.0);
+            ui.add(egui::Label::new(
+                RichText::new("Opening your archive").size(22.0).strong(),
+            ));
+            ui.add_space(10.0);
+            ui.spinner();
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(
+                RichText::new("Reading channels, artwork, and saved progress...")
+                    .size(12.0)
+                    .color(ui.visuals().weak_text_color()),
+            ));
+        });
+    }
+
     fn welcome_view(&mut self, ui: &mut Ui) {
         let mut get_started = false;
         let mut open_settings = false;
@@ -6000,16 +6109,29 @@ impl eframe::App for SeshatApp {
                 }
             }
         }
+        self.poll_catalog_load(&ctx);
         self.refresh_display_required();
         self.tick_watch_progress();
         self.poll_patreon_login(&ctx);
         self.poll_cache_size(&ctx);
-        if !self.startup_updates_started {
+        if !self.catalog_loading && !self.startup_updates_started {
             self.startup_updates_started = true;
             self.enqueue_auto_updates(false);
         }
         let theme = if self.dark { Theme::Dark } else { Theme::Light };
         let bg = ctx.style_of(theme).visuals.panel_fill;
+
+        if self.catalog_loading {
+            egui::Panel::top("seshat-titlebar")
+                .frame(Frame::NONE.fill(bg))
+                .show_separator_line(false)
+                .show(ui, |ui| self.titlebar(ui));
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(bg))
+                .show(ui, |ui| self.loading_view(ui));
+            resize_handles(ui);
+            return;
+        }
 
         if self.video_fullscreen
             && (self.embedded.is_none() || !matches!(self.view, View::Watch(_)))
