@@ -30,7 +30,8 @@ Seshat Archive turns exported Patreon folders into a local, searchable library �
 - **Convert** — temporary HLS streams become permanent MP4 files, with available subtitles embedded via FFmpeg.
 - **Play** - videos play inside the app with libmpv, including theater mode and fullscreen, or in mpv, ffplay, or VLC.
 - **Keep** — thumbnails, posters, and remote artwork are cached locally; signed links can expire without breaking the gallery.
-- **Customize** — dark and light themes, ten accent colors, auto-updating channels, and a seven-step guided tour.
+- **Customize** - dark and light themes, ten accent colors, auto-updating channels, and a seven-step guided tour.
+- **Track** - bookmark videos, revisit watch history, and see playback progress on thumbnails.
 
 ## Third-party tools
 
@@ -66,6 +67,7 @@ The binary is written to `target\release\SeshatArchive.exe`. Prebuilt binaries a
 ## Notes
 
 - New downloads need a Patreon sign-in. The session is stored locally under `%APPDATA%\SeshatArchive`.
+- Bookmarks, watch history, and playback progress are stored in `%APPDATA%\SeshatArchive\library-state.json`, so they survive app updates.
 - In-app playback is optional; add `libmpv-2.dll` under `%APPDATA%\SeshatArchive\tools\libmpv`.
 - The default archive root is `C:\Patreon`; set `PATREON_DIR` to use another folder.
 - Patreon's signed stream URLs expire. Convert HLS streams soon after downloading; the catalog and cached artwork keep working.

@@ -8,6 +8,7 @@ mod player;
 mod power;
 mod update;
 mod video;
+mod watch_state;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -21,6 +22,7 @@ use eframe::egui::{
 };
 use model::{Catalog, Channel, ImageSource, Post, PostKind};
 use player::PlayerKind;
+use watch_state::WatchState;
 
 const ACCENT: Color32 = Color32::from_rgb(235, 235, 235);
 const ACCENT_OPTIONS: &[(&str, &str, [u8; 3])] = &[
@@ -379,6 +381,8 @@ fn main() -> eframe::Result<()> {
 enum View {
     Home,
     Channels,
+    Bookmarks,
+    History,
     Channel(String),
     Watch(String),
 }
@@ -671,6 +675,8 @@ struct SeshatApp {
     archival_channels: HashSet<String>,
     auto_update_channels: HashSet<String>,
     delete_channel: Option<String>,
+    watch_state: WatchState,
+    last_progress_save: Instant,
     logo_star: egui::TextureHandle,
     logo_full: egui::TextureHandle,
     github_mark: egui::TextureHandle,
@@ -859,6 +865,8 @@ impl SeshatApp {
             archival_channels: saved.archival.into_iter().collect(),
             auto_update_channels: saved.auto_update.into_iter().collect(),
             delete_channel: None,
+            watch_state: WatchState::load(),
+            last_progress_save: Instant::now(),
             logo_star,
             logo_full,
             github_mark,
@@ -985,6 +993,9 @@ impl SeshatApp {
         if !keep_video {
             self.stop_video();
         }
+        if let View::Watch(id) = &view {
+            self.record_view(id);
+        }
         self.view = view;
     }
 
@@ -992,6 +1003,8 @@ impl SeshatApp {
         match &self.view {
             View::Home => "home".to_owned(),
             View::Channels => "channels".to_owned(),
+            View::Bookmarks => "bookmarks".to_owned(),
+            View::History => "history".to_owned(),
             View::Channel(id) => format!("channel:{id}"),
             View::Watch(id) => format!("watch:{id}"),
         }
@@ -1019,6 +1032,12 @@ impl SeshatApp {
         let categories = discover_categories(&posts);
         self.category_cache.insert(key, categories.clone());
         categories
+    }
+
+    fn matches_search(&self, post: &Post) -> bool {
+        self.search_tokens
+            .iter()
+            .all(|token| post.search_text.contains(token))
     }
 
     fn filtered_posts(&self, channel_id: Option<&str>) -> Vec<&Post> {
@@ -1082,11 +1101,63 @@ impl SeshatApp {
     }
 
     fn stop_video(&mut self) {
+        self.save_current_progress();
         self.embedded = None;
         self.video_theater = false;
         self.video_controls_opacity = 0.0;
         self.video_seek_preview = None;
         self.set_display_required(false);
+    }
+
+    fn record_view(&mut self, post_id: &str) {
+        if self
+            .catalog
+            .post(post_id)
+            .is_some_and(|post| post.has_video())
+        {
+            self.watch_state.record_view(post_id);
+            self.watch_state.save();
+        }
+    }
+
+    fn toggle_bookmark(&mut self, post_id: &str) {
+        if !self
+            .catalog
+            .post(post_id)
+            .is_some_and(|post| post.has_video())
+        {
+            return;
+        }
+        let active = self.watch_state.toggle_bookmark(post_id);
+        self.watch_state.save();
+        self.notify(if active {
+            "Saved for later."
+        } else {
+            "Removed from saved videos."
+        });
+    }
+
+    fn save_current_progress(&mut self) {
+        let Some((post_id, state)) = self
+            .embedded
+            .as_ref()
+            .map(|player| (player.post_id().to_owned(), player.state()))
+        else {
+            return;
+        };
+        if state.duration > 0.0 {
+            self.watch_state
+                .update_progress(&post_id, state.time, state.duration);
+            self.watch_state.save();
+        }
+    }
+
+    fn tick_watch_progress(&mut self) {
+        if self.last_progress_save.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.last_progress_save = Instant::now();
+        self.save_current_progress();
     }
 
     fn play_post(&mut self, post_id: &str) {
@@ -3761,7 +3832,10 @@ impl SeshatApp {
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect();
-            if !matches!(self.view, View::Home | View::Channel(_)) {
+            if !matches!(
+                self.view,
+                View::Home | View::Channel(_) | View::Bookmarks | View::History
+            ) {
                 next_view = Some(View::Home);
             }
         }
@@ -3814,6 +3888,12 @@ impl SeshatApp {
                     if nav_tab(ui, "Channels", current_view == View::Channels, None).clicked() {
                         next_view = Some(View::Channels);
                     }
+                    if nav_tab(ui, "Bookmarks", current_view == View::Bookmarks, None).clicked() {
+                        next_view = Some(View::Bookmarks);
+                    }
+                    if nav_tab(ui, "History", current_view == View::History, None).clicked() {
+                        next_view = Some(View::History);
+                    }
                     if !self.catalog.channels.is_empty() {
                         ui.add_space(4.0);
                         ui.add(egui::Separator::default().vertical());
@@ -3860,9 +3940,13 @@ impl SeshatApp {
         self.toolbar(ui, "Latest", self.filtered_count(None));
         let posts = self.filtered_posts(None);
         let mut open = None;
-        self.render_grid(ui, &posts, &mut open);
+        let mut bookmark = None;
+        self.render_grid(ui, &posts, &mut open, &mut bookmark);
         if let Some(id) = open {
             self.set_view(View::Watch(id));
+        }
+        if let Some(id) = bookmark {
+            self.toggle_bookmark(&id);
         }
         self.footer(ui);
     }
@@ -3968,11 +4052,175 @@ impl SeshatApp {
         );
         let posts = self.filtered_posts(Some(channel_id));
         let mut open = None;
-        self.render_grid(ui, &posts, &mut open);
+        let mut bookmark = None;
+        self.render_grid(ui, &posts, &mut open, &mut bookmark);
         if let Some(id) = open {
             self.set_view(View::Watch(id));
         }
+        if let Some(id) = bookmark {
+            self.toggle_bookmark(&id);
+        }
         self.footer(ui);
+    }
+
+    fn bookmarks_view(&mut self, ui: &mut Ui) {
+        let ids = self.watch_state.bookmark_ids();
+        let total = ids
+            .iter()
+            .filter(|id| self.catalog.post(id).is_some_and(|post| post.has_video()))
+            .count();
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(
+                RichText::new("Saved videos").size(24.0).strong(),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(egui::Label::new(
+                    RichText::new(format!(
+                        "{total} {}",
+                        if total == 1 { "video" } else { "videos" }
+                    ))
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+                ));
+            });
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Videos you save for later. Bookmark from any video card or watch page.",
+                )
+                .size(11.5)
+                .color(ui.visuals().weak_text_color()),
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+
+        let posts = ids
+            .iter()
+            .filter_map(|id| self.catalog.post(id))
+            .filter(|post| post.has_video() && self.matches_search(post))
+            .collect::<Vec<_>>();
+        if posts.is_empty() {
+            self.empty_collection(
+                ui,
+                if self.search.is_empty() {
+                    "No saved videos yet"
+                } else {
+                    "Nothing matches your search"
+                },
+                if self.search.is_empty() {
+                    "Use the bookmark button on a video to keep it here."
+                } else {
+                    "Try a different search or clear the search field."
+                },
+            );
+            return;
+        }
+
+        let mut open = None;
+        let mut bookmark = None;
+        self.render_grid(ui, &posts, &mut open, &mut bookmark);
+        if let Some(id) = open {
+            self.set_view(View::Watch(id));
+        }
+        if let Some(id) = bookmark {
+            self.toggle_bookmark(&id);
+        }
+        self.footer(ui);
+    }
+
+    fn history_view(&mut self, ui: &mut Ui) {
+        let ids = self.watch_state.history_ids();
+        let total = ids
+            .iter()
+            .filter(|id| self.catalog.post(id).is_some_and(|post| post.has_video()))
+            .count();
+        let mut clear = false;
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(
+                RichText::new("Watch history").size(24.0).strong(),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(egui::Label::new(
+                    RichText::new(format!(
+                        "{total} {}",
+                        if total == 1 { "video" } else { "videos" }
+                    ))
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+                ));
+                if total > 0 && ui.button("Clear history").clicked() {
+                    clear = true;
+                }
+            });
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new("Videos you have opened, newest first, with their watch progress.")
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+
+        if clear {
+            self.watch_state.clear_history();
+            self.watch_state.save();
+            self.notify("Watch history cleared.");
+            return;
+        }
+
+        let posts = ids
+            .iter()
+            .filter_map(|id| self.catalog.post(id))
+            .filter(|post| post.has_video() && self.matches_search(post))
+            .collect::<Vec<_>>();
+        if posts.is_empty() {
+            self.empty_collection(
+                ui,
+                if self.search.is_empty() {
+                    "No watch history yet"
+                } else {
+                    "Nothing matches your search"
+                },
+                if self.search.is_empty() {
+                    "Videos you open will appear here."
+                } else {
+                    "Try a different search or clear the search field."
+                },
+            );
+            return;
+        }
+
+        let mut open = None;
+        let mut bookmark = None;
+        self.render_grid(ui, &posts, &mut open, &mut bookmark);
+        if let Some(id) = open {
+            self.set_view(View::Watch(id));
+        }
+        if let Some(id) = bookmark {
+            self.toggle_bookmark(&id);
+        }
+        self.footer(ui);
+    }
+
+    fn empty_collection(&self, ui: &mut Ui, title: &str, body: &str) {
+        Frame::NONE
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(14.0)
+            .inner_margin(Margin::symmetric(24, 60))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Label::new(RichText::new(title).size(18.0).strong()));
+                    ui.add(egui::Label::new(
+                        RichText::new(body).color(ui.visuals().weak_text_color()),
+                    ));
+                });
+            });
     }
 
     fn channel_hero(&mut self, ui: &mut Ui, channel: &Channel) {
@@ -4100,7 +4348,13 @@ impl SeshatApp {
         ui.add_space(7.0);
     }
 
-    fn render_grid(&self, ui: &mut Ui, posts: &[&Post], open: &mut Option<String>) {
+    fn render_grid(
+        &self,
+        ui: &mut Ui,
+        posts: &[&Post],
+        open: &mut Option<String>,
+        bookmark: &mut Option<String>,
+    ) {
         if posts.is_empty() {
             Frame::NONE
                 .fill(ui.visuals().faint_bg_color)
@@ -4166,8 +4420,19 @@ impl SeshatApp {
                         let end = (start + columns).min(posts.len());
                         for post in &posts[start..end] {
                             let channel = self.catalog.channel_for_post(post);
-                            if post_card(ui, post, channel, card_width) {
+                            let action = post_card(
+                                ui,
+                                post,
+                                channel,
+                                card_width,
+                                self.watch_state.progress(&post.id),
+                                self.watch_state.is_bookmarked(&post.id),
+                            );
+                            if action.open {
                                 *open = Some(post.id.clone());
+                            }
+                            if action.bookmark {
+                                *bookmark = Some(post.id.clone());
                             }
                         }
                     },
@@ -4286,6 +4551,7 @@ impl SeshatApp {
         let main_width = if stacked { width } else { width - 382.0 };
         let mut next_view = None;
         let mut play = false;
+        let mut toggle_bookmark = false;
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -4353,6 +4619,38 @@ impl SeshatApp {
                             {
                                 play = true;
                             }
+                            if post.has_video() {
+                                let bookmarked = self.watch_state.is_bookmarked(&post.id);
+                                let accent = ui.visuals().hyperlink_color;
+                                let color = if bookmarked {
+                                    accent
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let button = egui::Button::new(
+                                    RichText::new(if bookmarked {
+                                        "Bookmarked"
+                                    } else {
+                                        "Save for later"
+                                    })
+                                    .size(12.5)
+                                    .color(color),
+                                )
+                                .fill(ui.visuals().widgets.inactive.bg_fill)
+                                .corner_radius(18.0)
+                                .min_size(Vec2::new(126.0, 36.0));
+                                if ui
+                                    .add(button)
+                                    .on_hover_text(if bookmarked {
+                                        "Remove from saved videos"
+                                    } else {
+                                        "Save this video for later"
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_bookmark = true;
+                                }
+                            }
                         });
                     });
 
@@ -4417,7 +4715,13 @@ impl SeshatApp {
                         ui.add_space(8.0);
                         for item in &up_next {
                             let item_channel = self.catalog.channel_for_post(item);
-                            if side_card(ui, item, item_channel, 364.0) {
+                            if side_card(
+                                ui,
+                                item,
+                                item_channel,
+                                364.0,
+                                self.watch_state.progress(&item.id),
+                            ) {
                                 next_view = Some(View::Watch(item.id.clone()));
                             }
                             ui.add_space(7.0);
@@ -4435,13 +4739,22 @@ impl SeshatApp {
             ui.add_space(8.0);
             for item in &up_next {
                 let item_channel = self.catalog.channel_for_post(item);
-                if side_card(ui, item, item_channel, width) {
+                if side_card(
+                    ui,
+                    item,
+                    item_channel,
+                    width,
+                    self.watch_state.progress(&item.id),
+                ) {
                     next_view = Some(View::Watch(item.id.clone()));
                 }
                 ui.add_space(7.0);
             }
         }
 
+        if toggle_bookmark {
+            self.toggle_bookmark(&post.id);
+        }
         if play {
             self.play_post(post_id);
         }
@@ -5249,6 +5562,7 @@ impl eframe::App for SeshatApp {
             }
         }
         self.refresh_display_required();
+        self.tick_watch_progress();
         self.poll_patreon_login(&ctx);
         if !self.startup_updates_started {
             self.startup_updates_started = true;
@@ -5332,6 +5646,8 @@ impl eframe::App for SeshatApp {
                                     match self.view.clone() {
                                         View::Home => self.home(ui),
                                         View::Channels => self.channels_view(ui),
+                                        View::Bookmarks => self.bookmarks_view(ui),
+                                        View::History => self.history_view(ui),
                                         View::Channel(id) => self.channel_view(ui, &id),
                                         View::Watch(id) => self.watch_view(ui, &id),
                                     }
@@ -5356,6 +5672,8 @@ impl eframe::App for SeshatApp {
 
 impl Drop for SeshatApp {
     fn drop(&mut self) {
+        self.save_current_progress();
+        self.watch_state.save();
         if self.display_required {
             power::set_display_required(false);
         }
@@ -6788,7 +7106,20 @@ fn paint_text_thumb(ui: &Ui, rect: Rect, post: &Post, channel: Option<&Channel>,
 Cards
 -------------------------------------------------------------------------- */
 
-fn post_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) -> bool {
+#[derive(Default)]
+struct CardAction {
+    open: bool,
+    bookmark: bool,
+}
+
+fn post_card(
+    ui: &mut Ui,
+    post: &Post,
+    channel: Option<&Channel>,
+    width: f32,
+    progress: Option<f32>,
+    bookmarked: bool,
+) -> CardAction {
     let image_height = (width * 9.0 / 16.0).round();
     let height = image_height + 67.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
@@ -6806,6 +7137,83 @@ fn post_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) ->
 
     let (thumb_rect, _) = child.allocate_exact_size(Vec2::new(width, image_height), Sense::hover());
     paint_thumb(&child, thumb_rect, post, channel);
+
+    let accent = ui.visuals().hyperlink_color;
+    let bookmark_rect = Rect::from_center_size(
+        Pos2::new(thumb_rect.right() - 22.0, thumb_rect.top() + 22.0),
+        Vec2::splat(34.0),
+    );
+    let bookmark_response = if post.has_video() {
+        let response = ui
+            .interact(
+                bookmark_rect,
+                ui.scope_id().with(("bookmark", post.id.as_str())),
+                Sense::click(),
+            )
+            .on_hover_text(if bookmarked {
+                "Remove from saved videos"
+            } else {
+                "Save for later"
+            });
+        let hovered = response.hovered();
+        let background = if bookmarked {
+            accent
+        } else if hovered {
+            Color32::from_black_alpha(170)
+        } else {
+            Color32::from_black_alpha(105)
+        };
+        ui.painter()
+            .circle_filled(bookmark_rect.center(), 15.0, background);
+        let icon_color = if bookmarked {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
+        let center = bookmark_rect.center() + Vec2::new(0.0, 1.0);
+        let stroke = Stroke::new(1.5, icon_color);
+        let left = center.x - 4.5;
+        let right = center.x + 4.5;
+        let top = center.y - 6.5;
+        let bottom = center.y + 6.5;
+        ui.painter()
+            .line_segment([Pos2::new(left, top), Pos2::new(left, bottom)], stroke);
+        ui.painter()
+            .line_segment([Pos2::new(right, top), Pos2::new(right, bottom)], stroke);
+        ui.painter()
+            .line_segment([Pos2::new(left, top), Pos2::new(right, top)], stroke);
+        ui.painter().line_segment(
+            [Pos2::new(left, bottom), Pos2::new(center.x, bottom - 3.5)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [Pos2::new(right, bottom), Pos2::new(center.x, bottom - 3.5)],
+            stroke,
+        );
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        Some(response)
+    } else {
+        None
+    };
+
+    if let Some(fraction) = progress {
+        let track = Rect::from_min_max(
+            Pos2::new(thumb_rect.left() + 12.0, thumb_rect.bottom() - 6.0),
+            Pos2::new(thumb_rect.right() - 12.0, thumb_rect.bottom() - 2.0),
+        );
+        ui.painter()
+            .rect_filled(track, 2.0, Color32::from_black_alpha(110));
+        let filled = Rect::from_min_max(
+            track.min,
+            Pos2::new(
+                track.left() + track.width() * fraction.clamp(0.0, 1.0),
+                track.max.y,
+            ),
+        );
+        ui.painter().rect_filled(filled, 2.0, accent);
+    }
 
     child.add_space(8.0);
     child.allocate_ui_with_layout(
@@ -6848,7 +7256,13 @@ fn post_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) ->
             StrokeKind::Inside,
         );
     }
-    response.clicked()
+    let bookmark_clicked = bookmark_response
+        .as_ref()
+        .is_some_and(|response| response.clicked());
+    CardAction {
+        open: response.clicked() && !bookmark_clicked,
+        bookmark: bookmark_clicked,
+    }
 }
 
 fn channel_card(ui: &mut Ui, channel: &Channel, latest: &[Post], width: f32) -> bool {
@@ -6958,7 +7372,13 @@ fn channel_card(ui: &mut Ui, channel: &Channel, latest: &[Post], width: f32) -> 
     response.clicked()
 }
 
-fn side_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) -> bool {
+fn side_card(
+    ui: &mut Ui,
+    post: &Post,
+    channel: Option<&Channel>,
+    width: f32,
+    progress: Option<f32>,
+) -> bool {
     let height = 82.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let painter = ui.painter();
@@ -6966,6 +7386,23 @@ fn side_card(ui: &mut Ui, post: &Post, channel: Option<&Channel>, width: f32) ->
 
     let thumb_rect = Rect::from_min_size(rect.min + Vec2::new(5.0, 5.0), Vec2::new(136.0, 72.0));
     paint_thumb(ui, thumb_rect, post, channel);
+    if let Some(fraction) = progress {
+        let accent = ui.visuals().hyperlink_color;
+        let track = Rect::from_min_max(
+            Pos2::new(thumb_rect.left() + 8.0, thumb_rect.bottom() - 6.0),
+            Pos2::new(thumb_rect.right() - 8.0, thumb_rect.bottom() - 2.0),
+        );
+        ui.painter()
+            .rect_filled(track, 2.0, Color32::from_black_alpha(110));
+        let filled = Rect::from_min_max(
+            track.min,
+            Pos2::new(
+                track.left() + track.width() * fraction.clamp(0.0, 1.0),
+                track.max.y,
+            ),
+        );
+        ui.painter().rect_filled(filled, 2.0, accent);
+    }
 
     let text_x = thumb_rect.right() + 10.0;
     ui.painter().text(

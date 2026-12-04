@@ -3,6 +3,7 @@
 /tools
 /browser-profile
 /settings.json
+/library-state.json
 /check.log
 /build.log
 /app.out.log
