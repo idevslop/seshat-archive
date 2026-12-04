@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <sub>36-second tour: gallery, channel pages, in-app playback, search, and settings. <a href="https://idevslop.github.io/seshat-archive/preview/">Watch the preview</a> or <a href="assets/readme/preview.mp4">download the MP4</a>.</sub>
+  <sub>36-second tour: gallery, channel pages, in-app playback, and search. <a href="https://idevslop.github.io/seshat-archive/preview/">Watch the preview</a> or <a href="assets/readme/preview.mp4">download the MP4</a>.</sub>
 </p>
 
 ## What it does
