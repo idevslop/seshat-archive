@@ -628,6 +628,7 @@ struct SeshatApp {
     player_captions: bool,
     embedded: Option<video::MpvPlayer>,
     video_fullscreen: bool,
+    video_theater: bool,
     video_controls_opacity: f32,
     video_activity: Instant,
     video_seek_preview: Option<f64>,
@@ -747,7 +748,7 @@ const TOUR_STEPS: [TourStep; 7] = [
     },
     TourStep {
         title: "Watch videos your way",
-        body: "Videos can play right inside Seshat, with controls for play, skipping, volume, captions, and fullscreen. If you prefer another player, choose it in Settings > Playback.",
+        body: "Videos can play right inside Seshat, with controls for play, skipping, volume, captions, theater mode, and fullscreen. If you prefer another player, choose it in Settings > Playback.",
         target: TourTarget::Settings(SettingsTab::Playback),
     },
     TourStep {
@@ -815,6 +816,7 @@ impl SeshatApp {
             player_captions: true,
             embedded: None,
             video_fullscreen: false,
+            video_theater: false,
             video_controls_opacity: 0.0,
             video_activity: Instant::now(),
             video_seek_preview: None,
@@ -1081,6 +1083,7 @@ impl SeshatApp {
 
     fn stop_video(&mut self) {
         self.embedded = None;
+        self.video_theater = false;
         self.video_controls_opacity = 0.0;
         self.video_seek_preview = None;
         self.set_display_required(false);
@@ -4508,7 +4511,7 @@ impl SeshatApp {
                         .corner_radius(14.0)
                         .paint_at(ui, rect);
                     }
-                    self.video_overlay(ui, rect, false);
+                    self.video_overlay(ui, rect, false, false);
                     ui.ctx().request_repaint_after(Duration::from_millis(16));
                     return false;
                 }
@@ -4584,7 +4587,7 @@ impl SeshatApp {
         }
     }
 
-    fn video_overlay(&mut self, ui: &mut Ui, rect: Rect, fullscreen: bool) {
+    fn video_overlay(&mut self, ui: &mut Ui, rect: Rect, fullscreen: bool, theater: bool) {
         let state = match self.embedded.as_ref() {
             Some(player) => player.state(),
             None => return,
@@ -4609,7 +4612,7 @@ impl SeshatApp {
         let alpha = self.video_controls_opacity;
 
         if alpha <= 0.01 {
-            self.set_cursor_hidden(fullscreen, ui.ctx());
+            self.set_cursor_hidden(fullscreen || theater, ui.ctx());
             if inside
                 && ui
                     .ctx()
@@ -4655,6 +4658,7 @@ impl SeshatApp {
         let mut toggle_pause = false;
         let mut toggle_mute = false;
         let mut toggle_captions = false;
+        let mut toggle_theater = false;
         let mut toggle_fullscreen = false;
         let mut seek_to: Option<f64> = None;
         let mut volume_to: Option<f64> = None;
@@ -4690,7 +4694,7 @@ impl SeshatApp {
             white(225.0),
         );
 
-        let trailing = 202.0;
+        let trailing = if fullscreen { 202.0 } else { 244.0 };
         let duration_width = 44.0;
         let seek_left = time_x + 46.0 + 10.0;
         let seek_width = (row.right() - trailing - duration_width - 8.0 - seek_left).max(52.0);
@@ -4838,8 +4842,34 @@ impl SeshatApp {
         {
             toggle_captions = true;
         }
+        if !fullscreen {
+            let theater_rect = Rect::from_center_size(
+                Pos2::new(volume_x + 185.0, row.center().y),
+                Vec2::splat(36.0),
+            );
+            if overlay_button(
+                ui,
+                theater_rect,
+                "video-theater",
+                PlayerButton::Theater,
+                alpha,
+                theater,
+                if theater {
+                    "Exit theater (T)"
+                } else {
+                    "Theater mode (T)"
+                },
+            )
+            .clicked()
+            {
+                toggle_theater = true;
+            }
+        }
         let fullscreen_rect = Rect::from_center_size(
-            Pos2::new(volume_x + 185.0, row.center().y),
+            Pos2::new(
+                volume_x + if fullscreen { 185.0 } else { 227.0 },
+                row.center().y,
+            ),
             Vec2::splat(36.0),
         );
         if overlay_button(
@@ -4892,6 +4922,9 @@ impl SeshatApp {
             {
                 seek_to = Some((state.time + 5.0).min(duration));
             }
+            if !fullscreen && ui.ctx().input(|input| input.key_pressed(egui::Key::T)) {
+                toggle_theater = true;
+            }
         }
 
         if let Some(player) = self.embedded.as_ref() {
@@ -4919,6 +4952,14 @@ impl SeshatApp {
                 self.video_activity = Instant::now();
             }
         }
+        if toggle_theater {
+            let ctx = ui.ctx().clone();
+            if theater {
+                self.leave_video_theater(&ctx);
+            } else {
+                self.enter_video_theater(&ctx);
+            }
+        }
         if toggle_fullscreen {
             let ctx = ui.ctx().clone();
             if fullscreen {
@@ -4939,6 +4980,7 @@ impl SeshatApp {
 
     fn enter_video_fullscreen(&mut self, ctx: &egui::Context) {
         self.video_fullscreen = true;
+        self.video_theater = false;
         self.video_activity = Instant::now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
         ctx.request_repaint();
@@ -4949,6 +4991,19 @@ impl SeshatApp {
         self.video_seek_preview = None;
         self.set_cursor_hidden(false, ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.request_repaint();
+    }
+
+    fn enter_video_theater(&mut self, ctx: &egui::Context) {
+        self.video_theater = true;
+        self.video_activity = Instant::now();
+        ctx.request_repaint();
+    }
+
+    fn leave_video_theater(&mut self, ctx: &egui::Context) {
+        self.video_theater = false;
+        self.video_seek_preview = None;
+        self.set_cursor_hidden(false, ctx);
         ctx.request_repaint();
     }
 
@@ -4981,7 +5036,40 @@ impl SeshatApp {
                 Color32::WHITE,
             );
         }
-        self.video_overlay(ui, rect, true);
+        self.video_overlay(ui, rect, true, false);
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    fn theater_player(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.leave_video_theater(&ctx);
+            return;
+        }
+        let Some(player) = self.embedded.as_ref() else {
+            self.leave_video_theater(&ctx);
+            return;
+        };
+        if player.is_finished() {
+            self.stop_video();
+            self.leave_video_theater(&ctx);
+            return;
+        }
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+        let frame = self
+            .embedded
+            .as_mut()
+            .and_then(|player| player.frame(&ctx, rect.size(), ctx.pixels_per_point()));
+        if let Some(texture) = frame {
+            ui.painter().image(
+                texture,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        self.video_overlay(ui, rect, false, true);
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
@@ -5192,57 +5280,66 @@ impl eframe::App for SeshatApp {
             self.fullscreen_player(ui);
             return;
         }
+        if self.video_theater && (self.embedded.is_none() || !matches!(self.view, View::Watch(_))) {
+            self.leave_video_theater(&ctx);
+        }
 
         egui::Panel::top("seshat-titlebar")
             .frame(Frame::NONE.fill(bg))
             .show_separator_line(false)
             .show(ui, |ui| self.titlebar(ui));
 
-        egui::Panel::top("seshat-header")
-            .frame(Frame::NONE.fill(bg).inner_margin(Margin {
-                left: 20,
-                right: 20,
-                top: 2,
-                bottom: 8,
-            }))
-            .show(ui, |ui| self.header(ui));
+        if self.video_theater {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(Color32::BLACK))
+                .show(ui, |ui| self.theater_player(ui));
+        } else {
+            egui::Panel::top("seshat-header")
+                .frame(Frame::NONE.fill(bg).inner_margin(Margin {
+                    left: 20,
+                    right: 20,
+                    top: 2,
+                    bottom: 8,
+                }))
+                .show(ui, |ui| self.header(ui));
 
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(bg).inner_margin(Margin::symmetric(20, 14)))
-            .show(ui, |ui| {
-                if self.settings_open
-                    || self.download_open
-                    || self.channel_settings.is_some()
-                    || self.delete_channel.is_some()
-                {
-                    return;
-                }
-                let key = self.view_key();
-                ScrollArea::vertical()
-                    .id_salt(key)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let available = ui.available_width();
-                        let max_width = 1660.0;
-                        let pad = ((available - max_width) / 2.0).max(0.0);
-                        ui.horizontal_top(|ui| {
-                            ui.add_space(pad);
-                            ui.vertical(|ui| {
-                                ui.set_width(available.min(max_width));
-                                if self.catalog.channels.is_empty() {
-                                    self.welcome_view(ui);
-                                    return;
-                                }
-                                match self.view.clone() {
-                                    View::Home => self.home(ui),
-                                    View::Channels => self.channels_view(ui),
-                                    View::Channel(id) => self.channel_view(ui, &id),
-                                    View::Watch(id) => self.watch_view(ui, &id),
-                                }
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(bg).inner_margin(Margin::symmetric(20, 14)))
+                .show(ui, |ui| {
+                    if self.settings_open
+                        || self.download_open
+                        || self.channel_settings.is_some()
+                        || self.delete_channel.is_some()
+                    {
+                        return;
+                    }
+                    let key = self.view_key();
+                    ScrollArea::vertical()
+                        .id_salt(key)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let available = ui.available_width();
+                            let max_width = 1660.0;
+                            let pad = ((available - max_width) / 2.0).max(0.0);
+                            ui.horizontal_top(|ui| {
+                                ui.add_space(pad);
+                                ui.vertical(|ui| {
+                                    ui.set_width(available.min(max_width));
+                                    if self.catalog.channels.is_empty() {
+                                        self.welcome_view(ui);
+                                        return;
+                                    }
+                                    match self.view.clone() {
+                                        View::Home => self.home(ui),
+                                        View::Channels => self.channels_view(ui),
+                                        View::Channel(id) => self.channel_view(ui, &id),
+                                        View::Watch(id) => self.watch_view(ui, &id),
+                                    }
+                                });
                             });
                         });
-                    });
-            });
+                });
+        }
 
         self.poll_download_tasks(&ctx);
         self.poll_update_tasks(&ctx);
@@ -5805,6 +5902,7 @@ enum PlayerButton {
     Volume,
     Muted,
     Captions,
+    Theater,
     Fullscreen,
     ExitFullscreen,
 }
@@ -5919,6 +6017,17 @@ fn paint_player_icon(painter: &egui::Painter, center: Pos2, icon: PlayerButton, 
                 "CC",
                 FontId::proportional(12.0),
                 color,
+            );
+        }
+        PlayerButton::Theater => {
+            let screen = Rect::from_center_size(center, Vec2::new(19.0, 12.0));
+            painter.rect_stroke(screen, 2.0, stroke, StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    Pos2::new(screen.left() + 4.0, screen.bottom() - 3.0),
+                    Pos2::new(screen.right() - 4.0, screen.bottom() - 3.0),
+                ],
+                Stroke::new(1.2, color),
             );
         }
         PlayerButton::Fullscreen => {
