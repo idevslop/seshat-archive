@@ -5,6 +5,7 @@ mod catalog;
 mod downloader;
 mod model;
 mod player;
+mod power;
 mod update;
 mod video;
 
@@ -631,6 +632,7 @@ struct SeshatApp {
     video_activity: Instant,
     video_seek_preview: Option<f64>,
     video_cursor_hidden: bool,
+    display_required: bool,
     notice: Option<(String, Instant)>,
     error: Option<String>,
     last_physical_width: f32,
@@ -816,6 +818,7 @@ impl SeshatApp {
             video_activity: Instant::now(),
             video_seek_preview: None,
             video_cursor_hidden: false,
+            display_required: false,
             notice: None,
             error,
             last_physical_width: 0.0,
@@ -1059,10 +1062,26 @@ impl SeshatApp {
         matches!(self.player_pref.as_str(), "embedded" | "auto")
     }
 
+    fn set_display_required(&mut self, required: bool) {
+        if self.display_required != required {
+            self.display_required = required;
+            power::set_display_required(required);
+        }
+    }
+
+    fn refresh_display_required(&mut self) {
+        let playing = self.embedded.as_ref().is_some_and(|player| {
+            let state = player.state();
+            !state.paused && !player.is_finished()
+        });
+        self.set_display_required(playing);
+    }
+
     fn stop_video(&mut self) {
         self.embedded = None;
         self.video_controls_opacity = 0.0;
         self.video_seek_preview = None;
+        self.set_display_required(false);
     }
 
     fn play_post(&mut self, post_id: &str) {
@@ -5113,6 +5132,7 @@ impl eframe::App for SeshatApp {
                 }
             }
         }
+        self.refresh_display_required();
         if !self.startup_updates_started {
             self.startup_updates_started = true;
             self.enqueue_auto_updates(false);
@@ -5205,6 +5225,14 @@ impl eframe::App for SeshatApp {
         self.update_banner(&ctx);
         self.tour_modal(&ctx);
         resize_handles(ui);
+    }
+}
+
+impl Drop for SeshatApp {
+    fn drop(&mut self) {
+        if self.display_required {
+            power::set_display_required(false);
+        }
     }
 }
 
