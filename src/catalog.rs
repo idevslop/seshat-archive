@@ -64,7 +64,7 @@ fn scan_channel(channel_path: &Path) -> ChannelScan {
             if is_image(&name) {
                 images.push(name.clone());
             }
-            if lower.ends_with(".mp4") {
+            if lower.ends_with(".mp4") || lower.ends_with(".mkv") {
                 archived_count += 1;
             }
             if lower.starts_with("page_") && lower.ends_with(".json") {
@@ -80,10 +80,13 @@ fn scan_channel(channel_path: &Path) -> ChannelScan {
     let mut stream_count = 0usize;
     for name in &names_lower {
         if name.ends_with(".m3u8") {
-            let mut mp4 = String::with_capacity(name.len());
-            mp4.push_str(&name[..name.len() - 5]);
-            mp4.push_str(".mp4");
-            if !names_lower.contains(&mp4) {
+            let mut archived = String::with_capacity(name.len());
+            archived.push_str(&name[..name.len() - 5]);
+            archived.push_str(".mp4");
+            let mut archived_mkv = String::with_capacity(name.len());
+            archived_mkv.push_str(&name[..name.len() - 5]);
+            archived_mkv.push_str(".mkv");
+            if !names_lower.contains(&archived) && !names_lower.contains(&archived_mkv) {
                 stream_count += 1;
             }
         }
@@ -723,10 +726,13 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
         let is_video = duration > 0.0 && post_file_url.ends_with(".m3u8");
         let video_name = format!("{post_id}_post_video.m3u8");
         let archived_name = format!("{post_id}_post_video.mp4");
+        let archived_mkv_name = format!("{post_id}_post_video.mkv");
         let video_path = if is_video {
-            if scan.names_lower.contains(&archived_name) {
+            if scan.names_lower.contains(&archived_name.to_lowercase()) {
                 Some(channel_path.join(archived_name))
-            } else if scan.names_lower.contains(&video_name) {
+            } else if scan.names_lower.contains(&archived_mkv_name.to_lowercase()) {
+                Some(channel_path.join(archived_mkv_name))
+            } else if scan.names_lower.contains(&video_name.to_lowercase()) {
                 Some(channel_path.join(video_name))
             } else {
                 None

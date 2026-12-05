@@ -147,6 +147,7 @@ struct StoredSettings {
     archival: Vec<String>,
     auto_update: Vec<String>,
     resume_playback: Option<bool>,
+    archive_format: Option<String>,
     tour_completed: Option<bool>,
 }
 
@@ -210,6 +211,10 @@ fn load_settings() -> StoredSettings {
         resume_playback: value
             .get("resume_playback")
             .and_then(|value| value.as_bool()),
+        archive_format: value
+            .get("archive_format")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
         tour_completed: value
             .get("tour_completed")
             .and_then(|value| value.as_bool()),
@@ -224,6 +229,7 @@ fn save_settings(
     archival: &HashSet<String>,
     auto_update: &HashSet<String>,
     resume_playback: bool,
+    archive_format: downloader::ArchiveFormat,
     tour_completed: bool,
 ) -> Result<(), String> {
     let settings = settings_path();
@@ -241,6 +247,7 @@ fn save_settings(
         "archival_channels": archival,
         "auto_update_channels": auto_update,
         "resume_playback": resume_playback,
+        "archive_format": archive_format.key(),
         "tour_completed": tour_completed,
     });
     fs::write(
@@ -384,7 +391,7 @@ fn settings_subtitle(tab: SettingsTab) -> &'static str {
     match tab {
         SettingsTab::Library => "Folders, channels, and the archive source",
         SettingsTab::Appearance => "Theme and accent color",
-        SettingsTab::Playback => "External player and resume behavior",
+        SettingsTab::Playback => "Archive format, external player, and resume behavior",
         SettingsTab::Cache => "Artwork storage and cleanup",
         SettingsTab::Health => "Verification, failures, and diagnostics",
         SettingsTab::About => "Version, library statistics, and project notes",
@@ -764,6 +771,13 @@ struct ConvertTask {
     url: String,
 }
 
+struct MigrationTask {
+    receiver: Receiver<downloader::ConvertEvent>,
+    progress: f32,
+    message: String,
+    started: Instant,
+}
+
 struct UpdateTask {
     channel_id: String,
     channel_name: String,
@@ -805,6 +819,7 @@ struct SeshatApp {
     player_caption_delay: f64,
     caption_timing_open: bool,
     resume_playback: bool,
+    archive_format: downloader::ArchiveFormat,
     embedded: Option<video::MpvPlayer>,
     video_fullscreen: bool,
     video_theater: bool,
@@ -842,6 +857,7 @@ struct SeshatApp {
     install_task: Option<InstallTask>,
     run_task: Option<RunTask>,
     convert_task: Option<ConvertTask>,
+    migration_task: Option<MigrationTask>,
     update_task: Option<UpdateTask>,
     update_queue: VecDeque<String>,
     startup_updates_started: bool,
@@ -1033,6 +1049,11 @@ impl SeshatApp {
             player_caption_delay: 0.0,
             caption_timing_open: false,
             resume_playback: saved.resume_playback.unwrap_or(true),
+            archive_format: saved
+                .archive_format
+                .as_deref()
+                .and_then(downloader::ArchiveFormat::from_key)
+                .unwrap_or(downloader::ArchiveFormat::H264),
             embedded: None,
             video_fullscreen: false,
             video_theater: false,
@@ -1070,6 +1091,7 @@ impl SeshatApp {
             install_task: None,
             run_task: None,
             convert_task: None,
+            migration_task: None,
             update_task: None,
             update_queue: VecDeque::new(),
             startup_updates_started: false,
@@ -1263,6 +1285,7 @@ impl SeshatApp {
             &self.archival_channels,
             &self.auto_update_channels,
             self.resume_playback,
+            self.archive_format,
             self.tour_completed,
         ) {
             self.notify(error);
@@ -1894,6 +1917,7 @@ impl SeshatApp {
         let mut start_install = false;
         let mut verify_archive = false;
         let mut deep_verify_archive = false;
+        let mut start_migration = false;
         let mut retry_download: Option<(String, String)> = None;
         let mut dismiss_download: Option<String> = None;
         let mut copy_diagnostics = false;
@@ -2122,8 +2146,78 @@ impl SeshatApp {
                                     settings_header(ui, SettingsTab::Playback, &visuals);
                                     ui.add_space(10.0);
                                     ui.add(egui::Label::new(
+                                        RichText::new("Archive format").size(13.0).strong(),
+                                    ));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Choose how downloaded videos are stored. This affects new conversions and the batch conversion below; it does not rewrite files until you start the batch.",
+                                            )
+                                            .size(11.5)
+                                            .color(visuals.weak_text_color()),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(8.0);
+                                    let before_format = self.archive_format;
+                                    ui.horizontal(|ui| {
+                                        for format in [
+                                            downloader::ArchiveFormat::Mkv,
+                                            downloader::ArchiveFormat::H264,
+                                            downloader::ArchiveFormat::H265,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.archive_format,
+                                                format,
+                                                format.label(),
+                                            );
+                                        }
+                                    });
+                                    if self.archive_format != before_format {
+                                        self.persist_settings();
+                                    }
+                                    ui.add_space(8.0);
+                                    note_box(ui, &visuals, self.archive_format.description());
+                                    ui.add_space(10.0);
+                                    let has_videos = self
+                                        .catalog
+                                        .posts
+                                        .iter()
+                                        .any(|post| post.has_archived_video());
+                                    let running = self.migration_task.is_some();
+                                    let busy = self.run_task.is_some()
+                                        || self.convert_task.is_some()
+                                        || self.update_task.is_some()
+                                        || self.install_task.is_some();
+                                    if ui
+                                        .add_enabled(
+                                            has_videos && !running && !busy,
+                                            egui::Button::new(if running {
+                                                "Converting archived videos..."
+                                            } else {
+                                                "Convert all archived videos"
+                                            }),
+                                        )
+                                        .clicked()
+                                    {
+                                        start_migration = true;
+                                    }
+                                    if let Some(task) = &self.migration_task {
+                                        ui.add_space(8.0);
+                                        let eta = format_eta(task.progress, task.started);
+                                        thin_progress_bar(
+                                            ui,
+                                            task.progress,
+                                            &task.message,
+                                            eta.as_deref(),
+                                        );
+                                    }
+                                    ui.add_space(14.0);
+                                    ui.separator();
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
                                         RichText::new(
-                                            "MP4s play inside Seshat by default using libmpv. Choose an external player if you prefer, or switch back to the in-app player.",
+                                            "Archived videos play inside Seshat by default using libmpv. Choose an external player if you prefer, or switch back to the in-app player.",
                                         )
                                         .size(12.0)
                                         .color(visuals.weak_text_color()),
@@ -2816,6 +2910,9 @@ impl SeshatApp {
         if deep_verify_archive {
             self.start_deep_verify();
         }
+        if start_migration {
+            self.start_migration();
+        }
         if let Some((url, cause)) = retry_download {
             self.begin_download_caused(&url, true, Some(&cause));
         }
@@ -2923,6 +3020,7 @@ impl SeshatApp {
                                         task.started,
                                         ffmpeg,
                                         true,
+                                        self.archive_format,
                                     ),
                                     progress: 0.0,
                                     message: "Preparing conversion...".to_owned(),
@@ -3050,6 +3148,37 @@ impl SeshatApp {
                 self.start_next_update();
             } else {
                 self.convert_task = Some(task);
+            }
+        }
+
+        if let Some(mut task) = self.migration_task.take() {
+            active = true;
+            let mut finished = None;
+            while let Ok(event) = task.receiver.try_recv() {
+                match event {
+                    downloader::ConvertEvent::Progress(progress, message) => {
+                        task.progress = progress;
+                        task.message = message;
+                    }
+                    downloader::ConvertEvent::Done(result) => {
+                        finished = Some(result);
+                        break;
+                    }
+                }
+            }
+            if let Some(result) = finished {
+                match result {
+                    Ok(0) => self.notify("All archived videos already use the selected format."),
+                    Ok(count) => self.notify(format!(
+                        "Converted {count} archived {}.",
+                        if count == 1 { "video" } else { "videos" }
+                    )),
+                    Err(error) => self.notify(error),
+                }
+                self.reload(false);
+                self.start_next_update();
+            } else {
+                self.migration_task = Some(task);
             }
         }
 
@@ -3415,7 +3544,11 @@ impl SeshatApp {
         if url.is_empty() {
             return;
         }
-        if self.run_task.is_some() || self.convert_task.is_some() || self.update_task.is_some() {
+        if self.run_task.is_some()
+            || self.convert_task.is_some()
+            || self.update_task.is_some()
+            || self.migration_task.is_some()
+        {
             self.notify("Another download is still running.");
             return;
         }
@@ -3455,6 +3588,7 @@ impl SeshatApp {
             || self.run_task.is_some()
             || self.convert_task.is_some()
             || self.install_task.is_some()
+            || self.migration_task.is_some()
         {
             return;
         }
@@ -3477,8 +3611,14 @@ impl SeshatApp {
             let channel_path = self.data_dir.join(&channel.id);
             let url = channel_posts_url(&channel.patreon_url);
             let ledger_id = self.ledger.start(&url, convert);
-            let receiver =
-                downloader::start_channel_update(exe, url.clone(), channel_path, ffmpeg, convert);
+            let receiver = downloader::start_channel_update(
+                exe,
+                url.clone(),
+                channel_path,
+                ffmpeg,
+                convert,
+                self.archive_format,
+            );
             self.update_task = Some(UpdateTask {
                 channel_id: id,
                 channel_name: channel.name.clone(),
@@ -3613,6 +3753,53 @@ impl SeshatApp {
             self.data_dir.clone(),
         ));
         self.notify("Checking the archive against the raw Patreon JSON...");
+    }
+
+    fn start_migration(&mut self) {
+        if self.migration_task.is_some() {
+            self.notify("Archive conversion is already running.");
+            return;
+        }
+        if self.run_task.is_some() || self.convert_task.is_some() || self.update_task.is_some() {
+            self.notify("Wait for the current download or conversion to finish first.");
+            return;
+        }
+        if self.install_task.is_some() {
+            self.notify("Wait for the tool installation to finish first.");
+            return;
+        }
+        let Some(ffmpeg) = self.ffmpeg_exe.clone() else {
+            self.notify("Install FFmpeg before converting archived videos.");
+            return;
+        };
+        let mut files = self
+            .catalog
+            .posts
+            .iter()
+            .filter_map(|post| post.video_path.clone())
+            .filter(|path| {
+                path.extension().is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("mkv")
+                })
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        files.dedup();
+        if files.is_empty() {
+            self.notify("There are no archived videos to convert.");
+            return;
+        }
+        self.stop_video();
+        self.migration_task = Some(MigrationTask {
+            receiver: downloader::start_archive_migration(files, ffmpeg, self.archive_format),
+            progress: 0.0,
+            message: "Preparing archive conversion...".to_owned(),
+            started: Instant::now(),
+        });
+        self.notify(format!(
+            "Converting archived videos to {}...",
+            self.archive_format.label()
+        ));
     }
 
     fn poll_verify(&mut self, ctx: &egui::Context) {
@@ -4803,7 +4990,11 @@ impl SeshatApp {
                 let conversion_url = channel_posts_url(&channel.patreon_url);
                 let ledger_id = self.ledger.start(&conversion_url, true);
                 self.convert_task = Some(ConvertTask {
-                    receiver: downloader::start_channel_conversion(channel_path.clone(), ffmpeg),
+                    receiver: downloader::start_channel_conversion(
+                        channel_path.clone(),
+                        ffmpeg,
+                        self.archive_format,
+                    ),
                     progress: 0.0,
                     message: "Preparing conversion...".to_owned(),
                     started: Instant::now(),

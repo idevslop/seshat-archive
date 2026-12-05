@@ -19,6 +19,61 @@ const DOWNLOADER_API: &str =
 const FFMPEG_API: &str = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Mkv,
+    H264,
+    H265,
+}
+
+impl ArchiveFormat {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Mkv => "mkv",
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value {
+            "mkv" => Some(Self::Mkv),
+            "h264" => Some(Self::H264),
+            "h265" => Some(Self::H265),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mkv => "MKV",
+            Self::H264 => "MP4 - H.264",
+            Self::H265 => "MP4 - H.265",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mkv => "mkv",
+            Self::H264 | Self::H265 => "mp4",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Mkv => {
+                "Lossless remux. Keeps every audio, subtitle, and attachment track, with no re-encoding and no quality loss. Best archival fidelity; some TVs and older apps cannot play MKV."
+            }
+            Self::H264 => {
+                "Widest compatibility. H.264 sources are remuxed without quality loss; other codecs are re-encoded. A good balance for sharing and playback; larger than H.265."
+            }
+            Self::H265 => {
+                "Smaller files at similar quality, but every video is re-encoded, so it is slower and slightly lossy. Older devices and some players do not support H.265."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Downloader,
     Ffmpeg,
@@ -642,7 +697,8 @@ fn collect_streams(directory: &Path, since: SystemTime, output: &mut Vec<PathBuf
             continue;
         }
         let stable = path.with_extension("mp4");
-        if stable.is_file() {
+        let stable_mkv = path.with_extension("mkv");
+        if stable.is_file() || stable_mkv.is_file() {
             continue;
         }
         output.push(path);
@@ -685,6 +741,15 @@ fn quarantine_stream(stream: &Path) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn run_ffmpeg(command: &mut Command) -> Result<std::process::Output, String> {
+    run_ffmpeg_limited(command, 10 * 60 * 1000, 1024 * 1024 * 1024)
+}
+
+#[cfg(windows)]
+fn run_ffmpeg_limited(
+    command: &mut Command,
+    timeout_ms: u32,
+    memory_limit: usize,
+) -> Result<std::process::Output, String> {
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -696,8 +761,6 @@ fn run_ffmpeg(command: &mut Command) -> Result<std::process::Output, String> {
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
-    const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
-    const TIMEOUT_MS: u32 = 10 * 60 * 1000;
 
     command.stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| error.to_string())?;
@@ -715,7 +778,7 @@ fn run_ffmpeg(command: &mut Command) -> Result<std::process::Output, String> {
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             limits.BasicLimitInformation.LimitFlags =
                 JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            limits.ProcessMemoryLimit = MEMORY_LIMIT;
+            limits.ProcessMemoryLimit = memory_limit;
             let _ = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -725,7 +788,7 @@ fn run_ffmpeg(command: &mut Command) -> Result<std::process::Output, String> {
             let _ = AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
         }
 
-        let wait = WaitForSingleObject(child.as_raw_handle() as HANDLE, TIMEOUT_MS);
+        let wait = WaitForSingleObject(child.as_raw_handle() as HANDLE, timeout_ms);
         if wait == WAIT_TIMEOUT {
             if !job.is_null() {
                 let _ = TerminateJobObject(job, 1);
@@ -749,6 +812,15 @@ fn run_ffmpeg(command: &mut Command) -> Result<std::process::Output, String> {
 
 #[cfg(not(windows))]
 fn run_ffmpeg(command: &mut Command) -> Result<std::process::Output, String> {
+    command.output().map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+fn run_ffmpeg_limited(
+    command: &mut Command,
+    _timeout_ms: u32,
+    _memory_limit: usize,
+) -> Result<std::process::Output, String> {
     command.output().map_err(|error| error.to_string())
 }
 
@@ -893,10 +965,74 @@ fn duration_mismatch(actual: f64, expected: f64) -> Option<String> {
     }
 }
 
+fn configure_conversion_command(
+    command: &mut Command,
+    format: ArchiveFormat,
+    stream: &Path,
+    output: &Path,
+) {
+    command
+        .arg("-y")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-protocol_whitelist")
+        .arg("file,http,https,tcp,tls,crypto,data")
+        .arg("-i")
+        .arg(stream);
+    match format {
+        ArchiveFormat::Mkv => {
+            command.arg("-map").arg("0").arg("-c").arg("copy");
+        }
+        ArchiveFormat::H264 => {
+            command
+                .arg("-map")
+                .arg("0:v:0?")
+                .arg("-map")
+                .arg("0:a:0?")
+                .arg("-map")
+                .arg("0:s:0?")
+                .arg("-c")
+                .arg("copy")
+                .arg("-c:s")
+                .arg("mov_text")
+                .arg("-movflags")
+                .arg("+faststart");
+        }
+        ArchiveFormat::H265 => {
+            command
+                .arg("-map")
+                .arg("0:v:0?")
+                .arg("-map")
+                .arg("0:a:0?")
+                .arg("-map")
+                .arg("0:s:0?")
+                .arg("-c:v")
+                .arg("libx265")
+                .arg("-crf")
+                .arg("24")
+                .arg("-preset")
+                .arg("medium")
+                .arg("-c:a")
+                .arg("aac")
+                .arg("-b:a")
+                .arg("192k")
+                .arg("-c:s")
+                .arg("mov_text")
+                .arg("-tag:v")
+                .arg("hvc1")
+                .arg("-movflags")
+                .arg("+faststart");
+        }
+    }
+    command.arg(output);
+}
+
 fn run_conversion(
     mut streams: Vec<PathBuf>,
     ffmpeg: PathBuf,
     delete_sources: bool,
+    format: ArchiveFormat,
     sender: Sender<ConvertEvent>,
 ) {
     streams.sort();
@@ -918,32 +1054,16 @@ fn run_conversion(
             index as f32 / total as f32,
             format!("Converting {name}..."),
         ));
-        let output = stream.with_extension("mp4");
+        let output = stream.with_extension(format.extension());
         let mut command = Command::new(&ffmpeg);
-        command
-            .arg("-y")
-            .arg("-hide_banner")
-            .arg("-loglevel")
-            .arg("error")
-            .arg("-protocol_whitelist")
-            .arg("file,http,https,tcp,tls,crypto,data")
-            .arg("-i")
-            .arg(stream)
-            .arg("-map")
-            .arg("0:v:0?")
-            .arg("-map")
-            .arg("0:a:0?")
-            .arg("-map")
-            .arg("0:s:0?")
-            .arg("-c")
-            .arg("copy")
-            .arg("-c:s")
-            .arg("mov_text")
-            .arg("-movflags")
-            .arg("+faststart")
-            .arg(&output);
+        configure_conversion_command(&mut command, format, stream, &output);
         windows_no_console(&mut command);
-        match run_ffmpeg(&mut command) {
+        let result = if format == ArchiveFormat::H265 {
+            run_ffmpeg_limited(&mut command, 2 * 60 * 60 * 1000, 2 * 1024 * 1024 * 1024)
+        } else {
+            run_ffmpeg(&mut command)
+        };
+        match result {
             Ok(result) if result.status.success() => match validate_media(&output, &ffmpeg) {
                 Ok(actual) => {
                     let mismatch = expected_duration_for(stream, &mut expected_cache)
@@ -1030,22 +1150,309 @@ pub fn start_conversion(
     since: SystemTime,
     ffmpeg: PathBuf,
     delete_sources: bool,
+    format: ArchiveFormat,
 ) -> Receiver<ConvertEvent> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut streams = Vec::new();
         collect_streams(&archive, since, &mut streams, 4);
-        run_conversion(streams, ffmpeg, delete_sources, sender);
+        run_conversion(streams, ffmpeg, delete_sources, format, sender);
     });
     receiver
 }
 
-pub fn start_channel_conversion(channel: PathBuf, ffmpeg: PathBuf) -> Receiver<ConvertEvent> {
+pub fn start_channel_conversion(
+    channel: PathBuf,
+    ffmpeg: PathBuf,
+    format: ArchiveFormat,
+) -> Receiver<ConvertEvent> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut streams = Vec::new();
         collect_streams(&channel, SystemTime::UNIX_EPOCH, &mut streams, 2);
-        run_conversion(streams, ffmpeg, true, sender);
+        run_conversion(streams, ffmpeg, true, format, sender);
+    });
+    receiver
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MigrationPlan {
+    Skip,
+    Remux,
+    Encode,
+}
+
+fn probe_video(path: &Path, ffmpeg: &Path) -> Result<(String, f64), String> {
+    let ffprobe = ffmpeg.with_file_name("ffprobe.exe");
+    if !ffprobe.is_file() {
+        return Err("ffprobe was not found; cannot inspect this video.".to_owned());
+    }
+    let output = Command::new(&ffprobe)
+        .arg("-v")
+        .arg("error")
+        .arg("-select_streams")
+        .arg("v:0")
+        .arg("-show_entries")
+        .arg("stream=codec_name:format=duration")
+        .arg("-of")
+        .arg("json")
+        .arg(path)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("ffprobe failed: {}", tail(&output.stderr, 160)));
+    }
+    let value =
+        serde_json::from_slice::<Value>(&output.stdout).map_err(|error| error.to_string())?;
+    let codec = value
+        .get("streams")
+        .and_then(Value::as_array)
+        .and_then(|streams| streams.first())
+        .and_then(|stream| stream.get("codec_name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let duration = value
+        .get("format")
+        .and_then(|format| format.get("duration"))
+        .and_then(|duration| {
+            duration
+                .as_f64()
+                .or_else(|| duration.as_str().and_then(|text| text.parse::<f64>().ok()))
+        })
+        .unwrap_or(0.0);
+    if codec.is_empty() {
+        return Err("ffprobe did not find a video stream.".to_owned());
+    }
+    Ok((codec, duration))
+}
+
+fn migration_plan(format: ArchiveFormat, codec: &str, extension: &str) -> MigrationPlan {
+    let target_extension = format.extension();
+    let same_container = extension.eq_ignore_ascii_case(target_extension);
+    let same_codec = match format {
+        ArchiveFormat::Mkv => true,
+        ArchiveFormat::H264 => codec.eq_ignore_ascii_case("h264"),
+        ArchiveFormat::H265 => codec.eq_ignore_ascii_case("hevc"),
+    };
+    if same_container && same_codec {
+        MigrationPlan::Skip
+    } else if same_codec || format == ArchiveFormat::Mkv {
+        MigrationPlan::Remux
+    } else {
+        MigrationPlan::Encode
+    }
+}
+
+fn configure_migration_command(
+    command: &mut Command,
+    format: ArchiveFormat,
+    plan: MigrationPlan,
+    source: &Path,
+    output: &Path,
+) {
+    command
+        .arg("-y")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(source);
+    match (format, plan) {
+        (ArchiveFormat::Mkv, _) => {
+            command.arg("-map").arg("0").arg("-c").arg("copy");
+        }
+        (ArchiveFormat::H264, MigrationPlan::Remux) => {
+            command
+                .arg("-map")
+                .arg("0:v:0?")
+                .arg("-map")
+                .arg("0:a:0?")
+                .arg("-map")
+                .arg("0:s:0?")
+                .arg("-c")
+                .arg("copy")
+                .arg("-c:s")
+                .arg("mov_text")
+                .arg("-movflags")
+                .arg("+faststart");
+        }
+        (ArchiveFormat::H264, _) => {
+            command
+                .arg("-map")
+                .arg("0:v:0?")
+                .arg("-map")
+                .arg("0:a:0?")
+                .arg("-map")
+                .arg("0:s:0?")
+                .arg("-c:v")
+                .arg("libx264")
+                .arg("-crf")
+                .arg("20")
+                .arg("-preset")
+                .arg("medium")
+                .arg("-c:a")
+                .arg("aac")
+                .arg("-b:a")
+                .arg("192k")
+                .arg("-c:s")
+                .arg("mov_text")
+                .arg("-movflags")
+                .arg("+faststart");
+        }
+        (ArchiveFormat::H265, MigrationPlan::Remux) => {
+            command
+                .arg("-map")
+                .arg("0:v:0?")
+                .arg("-map")
+                .arg("0:a:0?")
+                .arg("-map")
+                .arg("0:s:0?")
+                .arg("-c")
+                .arg("copy")
+                .arg("-c:s")
+                .arg("mov_text")
+                .arg("-tag:v")
+                .arg("hvc1")
+                .arg("-movflags")
+                .arg("+faststart");
+        }
+        (ArchiveFormat::H265, _) => {
+            command
+                .arg("-map")
+                .arg("0:v:0?")
+                .arg("-map")
+                .arg("0:a:0?")
+                .arg("-map")
+                .arg("0:s:0?")
+                .arg("-c:v")
+                .arg("libx265")
+                .arg("-crf")
+                .arg("24")
+                .arg("-preset")
+                .arg("medium")
+                .arg("-c:a")
+                .arg("aac")
+                .arg("-b:a")
+                .arg("192k")
+                .arg("-c:s")
+                .arg("mov_text")
+                .arg("-tag:v")
+                .arg("hvc1")
+                .arg("-movflags")
+                .arg("+faststart");
+        }
+    }
+    command.arg(output);
+}
+
+fn migrate_video(source: &Path, ffmpeg: &Path, format: ArchiveFormat) -> Result<bool, String> {
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    let (codec, source_duration) = probe_video(source, ffmpeg)?;
+    let plan = migration_plan(format, &codec, extension);
+    if plan == MigrationPlan::Skip {
+        return Ok(false);
+    }
+    let target = source.with_extension(format.extension());
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".to_owned());
+    let temporary = source.with_file_name(format!("{stem}.seshat-migrate.{}", format.extension()));
+    let _ = fs::remove_file(&temporary);
+    let mut command = Command::new(ffmpeg);
+    configure_migration_command(&mut command, format, plan, source, &temporary);
+    windows_no_console(&mut command);
+    let (timeout, memory) = if plan == MigrationPlan::Encode {
+        (2 * 60 * 60 * 1000, 2 * 1024 * 1024 * 1024)
+    } else {
+        (10 * 60 * 1000, 1024 * 1024 * 1024)
+    };
+    let result = run_ffmpeg_limited(&mut command, timeout, memory);
+    let result = match result {
+        Ok(output) if output.status.success() => validate_media(&temporary, ffmpeg),
+        Ok(output) => Err(format!("ffmpeg failed: {}", tail(&output.stderr, 240))),
+        Err(error) => Err(error),
+    };
+    let duration = match result {
+        Ok(duration) => duration,
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+    if let Some(reason) = duration_mismatch(duration, source_duration) {
+        let _ = fs::remove_file(&temporary);
+        return Err(reason);
+    }
+    if target.exists() {
+        fs::remove_file(&target)
+            .map_err(|error| format!("Could not replace {}: {error}", target.display()))?;
+    }
+    fs::rename(&temporary, &target)
+        .map_err(|error| format!("Could not move the converted video: {error}"))?;
+    if source != target && source.exists() {
+        let _ = fs::remove_file(source);
+    }
+    Ok(true)
+}
+
+pub fn start_archive_migration(
+    files: Vec<PathBuf>,
+    ffmpeg: PathBuf,
+    format: ArchiveFormat,
+) -> Receiver<ConvertEvent> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let total = files.len();
+        if total == 0 {
+            let _ = sender.send(ConvertEvent::Done(Ok(0)));
+            return;
+        }
+        let mut converted = 0usize;
+        let mut skipped = 0usize;
+        let mut failures = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            let name = file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let _ = sender.send(ConvertEvent::Progress(
+                index as f32 / total as f32,
+                format!("Converting {name}..."),
+            ));
+            match migrate_video(file, &ffmpeg, format) {
+                Ok(true) => converted += 1,
+                Ok(false) => skipped += 1,
+                Err(error) => failures.push(format!("{name}: {error}")),
+            }
+        }
+        let _ = sender.send(ConvertEvent::Progress(
+            1.0,
+            format!("Converted {converted}; skipped {skipped}."),
+        ));
+        if failures.is_empty() {
+            let _ = sender.send(ConvertEvent::Done(Ok(converted)));
+        } else {
+            let details = failures
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            let more = if failures.len() > 3 {
+                format!(" (+{} more)", failures.len() - 3)
+            } else {
+                String::new()
+            };
+            let _ = sender.send(ConvertEvent::Done(Err(format!(
+                "Converted {converted}, skipped {skipped}, {} failed: {details}{more}",
+                failures.len()
+            ))));
+        }
     });
     receiver
 }
@@ -1090,11 +1497,13 @@ fn create_placeholders(channel: &Path) -> Vec<PathBuf> {
     let mut created = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_mp4 = path
+        let is_archived = path
             .extension()
-            .map(|extension| extension.eq_ignore_ascii_case("mp4"))
+            .map(|extension| {
+                extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("mkv")
+            })
             .unwrap_or(false);
-        if !is_mp4 {
+        if !is_archived {
             continue;
         }
         let placeholder = path.with_extension("m3u8");
@@ -1165,6 +1574,7 @@ pub fn start_channel_update(
     channel: PathBuf,
     ffmpeg: Option<PathBuf>,
     convert: bool,
+    format: ArchiveFormat,
 ) -> Receiver<UpdateEvent> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -1190,7 +1600,7 @@ pub fn start_channel_update(
                     )));
                     return;
                 };
-                let conversion = start_channel_conversion(channel.clone(), ffmpeg);
+                let conversion = start_channel_conversion(channel.clone(), ffmpeg, format);
                 loop {
                     match conversion.recv() {
                         Ok(ConvertEvent::Progress(_, message)) => {
@@ -1241,6 +1651,104 @@ mod tests {
             Some((0.01, "Crawling posts...".to_owned()))
         );
         assert_eq!(progress_from_line("nothing useful"), None);
+    }
+
+    #[test]
+    fn migration_plans_pick_skip_remux_or_encode() {
+        assert_eq!(
+            migration_plan(ArchiveFormat::H264, "h264", "mp4"),
+            MigrationPlan::Skip
+        );
+        assert_eq!(
+            migration_plan(ArchiveFormat::H264, "h264", "mkv"),
+            MigrationPlan::Remux
+        );
+        assert_eq!(
+            migration_plan(ArchiveFormat::H264, "hevc", "mp4"),
+            MigrationPlan::Encode
+        );
+        assert_eq!(
+            migration_plan(ArchiveFormat::Mkv, "h264", "mp4"),
+            MigrationPlan::Remux
+        );
+        assert_eq!(
+            migration_plan(ArchiveFormat::Mkv, "hevc", "mkv"),
+            MigrationPlan::Skip
+        );
+        assert_eq!(
+            migration_plan(ArchiveFormat::H265, "hevc", "mkv"),
+            MigrationPlan::Remux
+        );
+        assert_eq!(
+            migration_plan(ArchiveFormat::H265, "h264", "mp4"),
+            MigrationPlan::Encode
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn migration_smoke_remuxes_and_reencodes() {
+        let dir =
+            std::env::temp_dir().join(format!("seshat-migration-smoke-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|directory| directory.join("ffmpeg.exe"))
+            .find(|path| path.is_file())
+            .expect("ffmpeg is required for this ignored smoke test");
+        let source = dir.join("source.mp4");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x90:rate=12:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&source)
+            .status()
+            .expect("ffmpeg is required for this ignored smoke test");
+        assert!(status.success());
+
+        assert_eq!(
+            migrate_video(&source, &ffmpeg, ArchiveFormat::Mkv),
+            Ok(true)
+        );
+        let mkv = source.with_extension("mkv");
+        assert!(mkv.is_file());
+        assert!(!source.exists());
+
+        assert_eq!(migrate_video(&mkv, &ffmpeg, ArchiveFormat::H264), Ok(true));
+        assert!(source.is_file());
+        assert!(!mkv.exists());
+        assert_eq!(
+            migrate_video(&source, &ffmpeg, ArchiveFormat::H264),
+            Ok(false)
+        );
+        assert_eq!(
+            migrate_video(&source, &ffmpeg, ArchiveFormat::H265),
+            Ok(true)
+        );
+        let (codec, _) = probe_video(&source, &ffmpeg).unwrap();
+        assert_eq!(codec, "hevc");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

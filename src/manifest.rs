@@ -469,8 +469,9 @@ impl ManifestStore {
                 checked += 1;
                 progress(checked, total, &post_id);
                 let archived = channel_path.join(format!("{post_id}_post_video.mp4"));
+                let archived_mkv = channel_path.join(format!("{post_id}_post_video.mkv"));
                 let stream = channel_path.join(format!("{post_id}_post_video.m3u8"));
-                if !archived.is_file() && !stream.is_file() {
+                if !archived.is_file() && !archived_mkv.is_file() && !stream.is_file() {
                     report.missing += 1;
                     report.issues.push(VerifyIssue {
                         post_id: post_id.clone(),

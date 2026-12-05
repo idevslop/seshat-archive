@@ -31,7 +31,7 @@ Seshat Archive turns exported Patreon folders into a searchable local library, a
 </p>
 
 - **Capture** the source JSON and URL, so the record starts with what actually existed.
-- **Transform** HLS streams into MP4 with FFmpeg, bounded by a timeout and memory limit.
+- **Transform** HLS streams into MP4 or MKV with FFmpeg, bounded by a timeout and memory limit.
 - **Verify** with `ffprobe`, SHA-256, and the source duration before a file is trusted.
 - **Custody** records the transform, the human reason (or `unrecorded`), and the last verification time.
 
@@ -47,6 +47,7 @@ Seshat Archive turns exported Patreon folders into a searchable local library, a
 ### Downloads and health
 
 - Paste a creator page or single post URL to archive it.
+- Choose **MKV** (lossless remux), **MP4/H.264** (compatibility), or **MP4/H.265** (smaller files) under Settings > Playback, with a batch action for existing videos.
 - Install PatreonDownloader and FFmpeg from Settings; sign in to Patreon once.
 - A hash-linked download ledger records every attempt and surfaces failures in **Needs attention**, with Retry and Dismiss.
 - Failed conversions are quarantined. Partial failures stay visible instead of hiding behind a successful count.
@@ -94,6 +95,7 @@ The binary is written to `target\release\SeshatArchive.exe`.
 ## Notes
 
 - In-app playback is optional; add `libmpv-2.dll` under `%APPDATA%\SeshatArchive\tools\libmpv`.
+- MKV preserves all tracks without re-encoding; H.265 is smaller but slower and less compatible; H.264 is the safest choice for sharing.
 - Patreon's signed stream URLs expire. Convert HLS streams soon after downloading.
 - Run **Settings > Health > Verify files** after moving or restoring a library; the first run establishes the hash baseline.
 
