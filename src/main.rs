@@ -6376,32 +6376,19 @@ impl SeshatApp {
                                     .as_ref()
                                     .is_some_and(|task| task.url == post.patreon_url);
                                 if downloading {
-                                    ui.add(egui::Label::new(
-                                        RichText::new("Downloading...")
-                                            .size(11.5)
-                                            .color(ui.visuals().weak_text_color()),
-                                    ));
+                                    ui.add_enabled(false, egui::Button::new("Archiving..."));
                                 } else if post.has_archived_video() {
-                                    ui.add(
-                                        egui::Button::new(
-                                            RichText::new("Downloaded")
-                                                .size(11.5)
-                                                .strong()
-                                                .color(Color32::from_rgb(105, 196, 128)),
-                                        )
-                                        .frame(false),
-                                    )
+                                    ui.add(egui::Button::new(
+                                        RichText::new("Archived")
+                                            .color(Color32::from_rgb(105, 196, 128)),
+                                    ))
                                     .on_hover_text("This video is already archived.");
                                 } else if !post.patreon_url.is_empty() {
-                                    let response = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Download").size(11.5).strong(),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("Download this video to the archive.");
-                                    if response.clicked() {
+                                    if ui
+                                        .button("Archive")
+                                        .on_hover_text("Archive this video.")
+                                        .clicked()
+                                    {
                                         download_post = true;
                                     }
                                 }
@@ -6537,9 +6524,7 @@ impl SeshatApp {
         }
         if download_post {
             if self.ffmpeg_exe.is_none() {
-                self.notify(
-                    "Install FFmpeg from the Download modal before downloading a video for the archive.",
-                );
+                self.notify("Install FFmpeg from the Download modal before archiving a video.");
             } else {
                 let url = post.patreon_url.clone();
                 self.begin_download_caused(&url, true, None);
