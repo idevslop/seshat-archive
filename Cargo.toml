@@ -1,6 +1,6 @@
 [package]
 name = "SeshatArchive"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "Seshat Archive - a native desktop reader for exported Patreon channels"
 license = "MIT"

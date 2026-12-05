@@ -49,6 +49,7 @@ https://github.com/user-attachments/assets/644f2fce-73cb-4e74-b5f1-456637d0da16
 ### Downloads and health
 
 - Paste a creator page or single post URL to archive it.
+- Archive a specific video from its watch page with the **Archive** button; it turns green when already archived.
 - Choose **MKV** (lossless remux), **MP4/H.264** (compatibility), or **MP4/H.265** (smaller files) under Settings > Playback, with a batch action for existing videos.
 - Install PatreonDownloader and FFmpeg from Settings; sign in to Patreon once.
 - A hash-linked download ledger records every attempt and surfaces failures in **Needs attention**, with Retry and Dismiss.
@@ -56,7 +57,7 @@ https://github.com/user-attachments/assets/644f2fce-73cb-4e74-b5f1-456637d0da16
 - Each post gets a custody record with source duration, file sizes, SHA-256 hashes, transform details, and an explicit human reason.
 - **Verify files** re-reads tracked media. **Deep verify** rebuilds the expected video list from the raw Patreon JSON without trusting the catalog.
 - **Settings > Health** also shows stale auto-update channels, attempt counts, and a diagnostics bundle you can copy or export.
-- Per-channel options: auto-update, archive-as-MP4, manual update, and deletion.
+- Per-channel options: auto-update, archive-as-video, manual update, and deletion.
 
 ### Playback
 
