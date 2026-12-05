@@ -5877,9 +5877,9 @@ impl SeshatApp {
                             RichText::new("No channels yet").size(18.0).strong(),
                         ));
                         ui.add(egui::Label::new(
-                            RichText::new(
-                                r"Add an export folder with page_*.json files to E:\Patreon, then rescan.",
-                            )
+                            RichText::new(format!(
+                                "Add an export folder with page_*.json files to {DEFAULT_DATA_DIR}, then rescan."
+                            ))
                             .color(ui.visuals().weak_text_color()),
                         ));
                     });
