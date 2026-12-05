@@ -446,6 +446,7 @@ fn finalize_import(
     archive: &Path,
     url: &str,
     known_channels: &[(String, String)],
+    progress: &Sender<RunEvent>,
 ) -> Result<PathBuf, String> {
     let mut entries = fs::read_dir(staging)
         .map_err(|error| format!("Could not inspect the download: {error}"))?
@@ -478,10 +479,17 @@ fn finalize_import(
         .flatten()
         .map(|entry| entry.path())
         .collect::<Vec<_>>();
+    let total_bytes = move_entries
+        .iter()
+        .map(|path| path_bytes(path))
+        .sum::<u64>()
+        .max(1);
+    let mut moved_bytes = 0_u64;
     for path in move_entries {
         let Some(name) = path.file_name() else {
             continue;
         };
+        let bytes = path_bytes(&path);
         let destination = target.join(name);
         if destination.exists() {
             if destination.is_dir() {
@@ -498,10 +506,32 @@ fn finalize_import(
                     .map_err(|error| format!("Could not move downloaded files: {error}"))?;
             }
         }
+        moved_bytes += bytes;
+        let fraction = (moved_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
+        let _ = progress.send(RunEvent::Progress(
+            0.99 + 0.01 * fraction,
+            format!("Finalizing archive... {:.0}%", fraction * 100.0),
+        ));
     }
 
     let _ = fs::remove_dir_all(staging);
     Ok(target)
+}
+
+fn path_bytes(path: &Path) -> u64 {
+    let Ok(metadata) = fs::metadata(path) else {
+        return 0;
+    };
+    if metadata.is_file() {
+        return metadata.len();
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| path_bytes(&entry.path()))
+        .sum()
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
@@ -532,7 +562,7 @@ pub fn start_download(
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let _ = fs::create_dir_all(&archive);
-        let staging = tools_root().join("staging");
+        let staging = archive.join(".seshat-staging");
         let _ = fs::remove_dir_all(&staging);
         if let Err(error) = fs::create_dir_all(&staging) {
             let _ = sender.send(RunEvent::Done(Err(format!(
@@ -585,7 +615,7 @@ pub fn start_download(
         let result = match status {
             Ok(status) if status.success() => {
                 let _ = sender.send(RunEvent::Progress(0.99, "Finalizing archive...".to_owned()));
-                finalize_import(&staging, &archive, &url, &known_channels)
+                finalize_import(&staging, &archive, &url, &known_channels, &sender)
             }
             Ok(status) => {
                 let _ = fs::remove_dir_all(&staging);
