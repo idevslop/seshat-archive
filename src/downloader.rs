@@ -51,6 +51,14 @@ impl ArchiveFormat {
         }
     }
 
+    pub fn target_label(self) -> &'static str {
+        match self {
+            Self::Mkv => "MKV",
+            Self::H264 => "H.264 MP4",
+            Self::H265 => "H.265 MP4",
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Mkv => "mkv",

@@ -4043,13 +4043,19 @@ impl SeshatApp {
                                     note_box(
                                         ui,
                                         &visuals,
-                                        "Patreon videos are temporary HLS streams. Convert them to MP4 for a permanent archive; temporary playlists are removed after successful conversion.",
+                                        &format!(
+                                            "Patreon videos are temporary HLS streams. Convert them to {} for a permanent archive; temporary playlists are removed after successful conversion.",
+                                            self.archive_format.target_label()
+                                        ),
                                     );
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.checkbox(
                                             &mut convert,
-                                            "Convert streams to MP4 for archival",
+                                            format!(
+                                                "Convert streams to {} for archival",
+                                                self.archive_format.target_label()
+                                            ),
                                         );
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -4771,18 +4777,27 @@ impl SeshatApp {
                 ui.separator();
                 ui.add_space(12.0);
                 ui.add(egui::Label::new(
-                    RichText::new("MP4 archival").size(14.0).strong(),
+                    RichText::new(format!(
+                        "{} archival",
+                        self.archive_format.target_label()
+                    ))
+                    .size(14.0)
+                    .strong(),
                 ));
                 ui.add_space(4.0);
                 ui.checkbox(
                     &mut archival,
-                    "Enable MP4 archival for this channel",
+                    format!(
+                        "Enable {} archival for this channel",
+                        self.archive_format.target_label()
+                    ),
                 );
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "Converts temporary HLS streams to MP4, embeds available subtitles, and removes the temporary playlist after each successful conversion.",
-                        )
+                        RichText::new(format!(
+                            "Converts temporary HLS streams to {}, embeds available subtitles, and removes the temporary playlist after each successful conversion.",
+                            self.archive_format.target_label()
+                        ))
                         .size(11.0)
                         .color(visuals.weak_text_color()),
                     )
@@ -4792,7 +4807,7 @@ impl SeshatApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!(
-                            "{streams} temporary {} · {archived} archived MP4 {}",
+                            "{streams} temporary {} · {archived} archived video {}",
                             if streams == 1 { "stream" } else { "streams" },
                             if archived == 1 { "file" } else { "files" }
                         ))
@@ -4889,9 +4904,10 @@ impl SeshatApp {
                 });
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "Runs PatreonDownloader for this creator, then runs MP4 archival if it is enabled. Existing archived MP4s are skipped so their temporary HLS files are not downloaded again.",
-                        )
+                        RichText::new(format!(
+                            "Runs PatreonDownloader for this creator, then runs {} archival if it is enabled. Existing archived videos are skipped so their temporary HLS files are not downloaded again.",
+                            self.archive_format.target_label()
+                        ))
                         .size(11.0)
                         .color(visuals.weak_text_color()),
                     )
@@ -6375,7 +6391,7 @@ impl SeshatApp {
                                         )
                                         .frame(false),
                                     )
-                                    .on_hover_text("This video is already archived as MP4.");
+                                    .on_hover_text("This video is already archived.");
                                 } else if !post.patreon_url.is_empty() {
                                     let response = ui
                                         .add(
