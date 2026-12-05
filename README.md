@@ -20,9 +20,11 @@
   <img src="assets/readme/screens/grid-5.png" alt="Seshat Archive: welcome, gallery, appearance, and player screens" width="82%">
 </p>
 
-## What it is
+## Preview
 
-Seshat Archive turns exported Patreon folders into a searchable local library, and can download new creators or posts into it. Downloads use PatreonDownloader with a local, signed-in Chrome profile and no visible Chrome window.
+
+https://github.com/user-attachments/assets/644f2fce-73cb-4e74-b5f1-456637d0da16
+
 
 ## The archive loop
 
