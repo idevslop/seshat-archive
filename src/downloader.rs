@@ -522,7 +522,6 @@ fn finalize_import(
         ));
     }
 
-    let _ = fs::remove_dir_all(staging);
     Ok(target)
 }
 
@@ -540,6 +539,17 @@ fn path_bytes(path: &Path) -> u64 {
         .flatten()
         .map(|entry| path_bytes(&entry.path()))
         .sum()
+}
+
+fn clear_staging(path: &Path) {
+    for attempt in 0..5 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 4 => thread::sleep(std::time::Duration::from_millis(200)),
+            Err(_) => return,
+        }
+    }
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
@@ -571,8 +581,9 @@ pub fn start_download(
     thread::spawn(move || {
         let _ = fs::create_dir_all(&archive);
         let staging = archive.join(".seshat-staging");
-        let _ = fs::remove_dir_all(&staging);
+        clear_staging(&staging);
         if let Err(error) = fs::create_dir_all(&staging) {
+            clear_staging(&staging);
             let _ = sender.send(RunEvent::Done(Err(format!(
                 "Could not create the download staging folder: {error}"
             ))));
@@ -603,7 +614,7 @@ pub fn start_download(
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                let _ = fs::remove_dir_all(&staging);
+                clear_staging(&staging);
                 let _ = sender.send(RunEvent::Done(Err(format!(
                     "Could not start PatreonDownloader: {error}"
                 ))));
@@ -626,7 +637,7 @@ pub fn start_download(
                 finalize_import(&staging, &archive, &url, &known_channels, &sender)
             }
             Ok(status) => {
-                let _ = fs::remove_dir_all(&staging);
+                clear_staging(&staging);
                 let message = tail(stderr_text.as_bytes(), 400);
                 if message.is_empty() {
                     Err(format!("PatreonDownloader exited with status {status}."))
@@ -635,10 +646,11 @@ pub fn start_download(
                 }
             }
             Err(error) => {
-                let _ = fs::remove_dir_all(&staging);
+                clear_staging(&staging);
                 Err(format!("PatreonDownloader failed: {error}"))
             }
         };
+        clear_staging(&staging);
         let _ = sender.send(RunEvent::Done(result));
     });
     receiver
