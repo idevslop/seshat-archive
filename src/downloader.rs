@@ -558,6 +558,9 @@ pub fn start_download(
             command.current_dir(parent);
         }
         windows_no_console(&mut command);
+        if let Some(shell) = crate::browser::headless_shell_path() {
+            command.env("PUPPETEER_EXECUTABLE_PATH", shell);
+        }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -1551,6 +1554,9 @@ fn run_channel_downloader(
         command.current_dir(parent);
     }
     windows_no_console(&mut command);
+    if let Some(shell) = crate::browser::headless_shell_path() {
+        command.env("PUPPETEER_EXECUTABLE_PATH", shell);
+    }
     match command.output() {
         Ok(output) if output.status.success() => Ok(()),
         Ok(output) => {

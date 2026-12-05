@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs;
 use std::os::windows::io::AsRawHandle;
@@ -24,7 +25,8 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, ShowWindow,
+    DispatchMessageW, EnumWindows, GetWindowThreadProcessId, IsWindowVisible, MSG, PM_REMOVE,
+    PeekMessageW, SW_HIDE, ShowWindow,
 };
 
 #[link(name = "ntdll")]
@@ -36,6 +38,66 @@ unsafe extern "system" {
         information_length: u32,
         return_length: *mut u32,
     ) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        module: *mut c_void,
+        callback: Option<
+            unsafe extern "system" fn(
+                hook: isize,
+                event: u32,
+                window: windows_sys::Win32::Foundation::HWND,
+                object_id: i32,
+                child_id: i32,
+                thread_id: u32,
+                time: u32,
+            ),
+        >,
+        process_id: u32,
+        thread_id: u32,
+        flags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(hook: isize) -> i32;
+}
+
+thread_local! {
+    static HIDE_NEEDLE: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+
+unsafe extern "system" fn hide_on_show(
+    _hook: isize,
+    _event: u32,
+    window: windows_sys::Win32::Foundation::HWND,
+    _object_id: i32,
+    _child_id: i32,
+    _thread_id: u32,
+    _time: u32,
+) {
+    if unsafe { IsWindowVisible(window) } == 0 {
+        return;
+    }
+    let needle = HIDE_NEEDLE.with(|needle| needle.borrow().clone());
+    if needle.is_empty() {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(window, &mut pid);
+    }
+    if let Some(command_line) = process_command_line(pid) {
+        if command_line.to_lowercase().contains(&needle) {
+            unsafe {
+                ShowWindow(window, SW_HIDE);
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -144,17 +206,51 @@ impl ChromeWindowHider {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = thread::spawn(move || {
+            let needle = needle.to_lowercase();
+            HIDE_NEEDLE.with(|slot| {
+                *slot.borrow_mut() = needle.clone();
+            });
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_SHOW,
+                    EVENT_OBJECT_SHOW,
+                    std::ptr::null_mut(),
+                    Some(hide_on_show),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            let mut last_sweep = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
             while !flag.load(Ordering::Relaxed) {
-                let context = HideContext {
-                    needle: needle.to_lowercase(),
-                };
-                unsafe {
-                    EnumWindows(
-                        Some(hide_chrome_window),
-                        &context as *const _ as windows_sys::Win32::Foundation::LPARAM,
-                    );
+                let mut message: MSG = unsafe { std::mem::zeroed() };
+                while unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) }
+                    != 0
+                {
+                    unsafe {
+                        DispatchMessageW(&message);
+                    }
                 }
-                thread::sleep(Duration::from_millis(20));
+                if last_sweep.elapsed() >= Duration::from_millis(20) {
+                    let context = HideContext {
+                        needle: needle.clone(),
+                    };
+                    unsafe {
+                        EnumWindows(
+                            Some(hide_chrome_window),
+                            &context as *const _ as windows_sys::Win32::Foundation::LPARAM,
+                        );
+                    }
+                    last_sweep = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            if hook != 0 {
+                unsafe {
+                    UnhookWinEvent(hook);
+                }
             }
         });
         Self {
@@ -321,6 +417,10 @@ fn find_headless_shell() -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn headless_shell_path() -> Option<PathBuf> {
+    find_headless_shell()
 }
 
 fn windows_no_console(command: &mut Command) {
