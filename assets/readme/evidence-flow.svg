@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380" role="img" aria-labelledby="title desc">
+  <title id="title">Seshat Archive evidence flow</title>
+  <desc id="desc">Four stages: capture the source, transform the media, verify the copy, and record custody.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#111111"/>
+      <stop offset="1" stop-color="#1b1915"/>
+    </linearGradient>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#e8b45a"/>
+      <stop offset="1" stop-color="#f3e3c3"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="10" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#ffffff" stroke-opacity=".035"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="380" rx="22" fill="url(#bg)"/>
+  <rect width="1200" height="380" rx="22" fill="url(#grid)"/>
+  <circle cx="1090" cy="40" r="145" fill="#e8b45a" opacity=".05"/>
+  <circle cx="85" cy="350" r="120" fill="#ffffff" opacity=".035"/>
+
+  <text x="56" y="58" fill="#f1ede5" font-family="Segoe UI, Arial, sans-serif" font-size="13" letter-spacing="3">SESHAT ARCHIVE / EVIDENCE FLOW</text>
+  <text x="56" y="106" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="34" font-weight="600">A file is not the archive. The chain is.</text>
+  <text x="56" y="136" fill="#a8a195" font-family="Segoe UI, Arial, sans-serif" font-size="16">Every stage names the claim it can actually support.</text>
+
+  <path d="M120 232H1080" stroke="url(#line)" stroke-width="2" stroke-opacity=".5"/>
+  <g fill="#e8b45a" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700">
+    <text x="104" y="320">01</text>
+    <text x="374" y="320">02</text>
+    <text x="644" y="320">03</text>
+    <text x="914" y="320">04</text>
+  </g>
+
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <g>
+      <rect x="72" y="174" width="216" height="94" rx="14" fill="#181715" stroke="#3a352d"/>
+      <circle cx="104" cy="206" r="10" fill="#e8b45a" opacity=".18"/>
+      <circle cx="104" cy="206" r="4" fill="#e8b45a"/>
+      <text x="126" y="211" fill="#ffffff" font-size="18" font-weight="600">Capture</text>
+      <text x="92" y="238" fill="#a8a195" font-size="12">source JSON + URL</text>
+      <text x="92" y="256" fill="#e8b45a" font-size="11">proves what existed</text>
+    </g>
+
+    <g>
+      <rect x="342" y="174" width="216" height="94" rx="14" fill="#181715" stroke="#3a352d"/>
+      <circle cx="374" cy="206" r="10" fill="#e8b45a" opacity=".18"/>
+      <circle cx="374" cy="206" r="4" fill="#e8b45a"/>
+      <text x="396" y="211" fill="#ffffff" font-size="18" font-weight="600">Transform</text>
+      <text x="362" y="238" fill="#a8a195" font-size="12">FFmpeg + ffprobe</text>
+      <text x="362" y="256" fill="#e8b45a" font-size="11">proves it is playable</text>
+    </g>
+
+    <g>
+      <rect x="612" y="174" width="216" height="94" rx="14" fill="#181715" stroke="#3a352d"/>
+      <circle cx="644" cy="206" r="10" fill="#e8b45a" opacity=".18"/>
+      <circle cx="644" cy="206" r="4" fill="#e8b45a"/>
+      <text x="666" y="211" fill="#ffffff" font-size="18" font-weight="600">Verify</text>
+      <text x="632" y="238" fill="#a8a195" font-size="12">SHA-256 + duration</text>
+      <text x="632" y="256" fill="#e8b45a" font-size="11">proves the copy matches</text>
+    </g>
+
+    <g>
+      <rect x="882" y="174" width="216" height="94" rx="14" fill="#181715" stroke="#3a352d"/>
+      <circle cx="914" cy="206" r="10" fill="#e8b45a" opacity=".18"/>
+      <circle cx="914" cy="206" r="4" fill="#e8b45a"/>
+      <text x="936" y="211" fill="#ffffff" font-size="18" font-weight="600">Custody</text>
+      <text x="902" y="238" fill="#a8a195" font-size="12">reason + last check</text>
+      <text x="902" y="256" fill="#e8b45a" font-size="11">names what is missing</text>
+    </g>
+  </g>
+
+  <g stroke="#e8b45a" stroke-width="2" fill="none" opacity=".9">
+    <path d="M288 221h38"/>
+    <path d="M320 215l8 6-8 6"/>
+    <path d="M558 221h38"/>
+    <path d="M590 215l8 6-8 6"/>
+    <path d="M828 221h38"/>
+    <path d="M860 215l8 6-8 6"/>
+  </g>
+
+  <text x="1144" y="350" text-anchor="end" fill="#736c60" font-family="Segoe UI, Arial, sans-serif" font-size="10" letter-spacing="1">SELF-ATTESTED BY DEFAULT</text>
+</svg>

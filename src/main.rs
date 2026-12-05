@@ -3,6 +3,8 @@
 mod browser;
 mod catalog;
 mod downloader;
+mod ledger;
+mod manifest;
 mod model;
 mod player;
 mod power;
@@ -271,6 +273,23 @@ fn settings_header(ui: &mut Ui, tab: SettingsTab, _visuals: &egui::Visuals) {
                 );
             }
         }
+        SettingsTab::Health => {
+            painter.circle_stroke(icon_center, 13.0, stroke);
+            painter.line_segment(
+                [
+                    icon_center + Vec2::new(-7.0, 0.0),
+                    icon_center + Vec2::new(-1.0, 6.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    icon_center + Vec2::new(-1.0, 6.0),
+                    icon_center + Vec2::new(8.0, -7.0),
+                ],
+                stroke,
+            );
+        }
         SettingsTab::About => {
             painter.circle_stroke(icon_center, 13.0, stroke);
             painter.circle_filled(icon_center + Vec2::new(0.0, -6.0), 1.3, icon_color);
@@ -307,6 +326,7 @@ fn settings_subtitle(tab: SettingsTab) -> &'static str {
         SettingsTab::Appearance => "Theme and accent color",
         SettingsTab::Playback => "External player and resume behavior",
         SettingsTab::Cache => "Artwork storage and cleanup",
+        SettingsTab::Health => "Verification, failures, and diagnostics",
         SettingsTab::About => "Version, library statistics, and project notes",
     }
 }
@@ -484,6 +504,20 @@ enum Sort {
     Longest,
 }
 
+struct PostFilterCache {
+    channel: Option<String>,
+    filter: Filter,
+    sort: Sort,
+    search: String,
+    indices: Vec<usize>,
+}
+
+struct HealthCache {
+    checked: Instant,
+    quarantine: usize,
+    stale: Vec<(String, Option<u64>)>,
+}
+
 impl Sort {
     const ALL: [Self; 3] = [Self::Newest, Self::Oldest, Self::Longest];
 
@@ -644,6 +678,8 @@ struct RunTask {
     receiver: Receiver<downloader::RunEvent>,
     convert: bool,
     started: SystemTime,
+    ledger_id: String,
+    url: String,
 }
 
 struct ConvertTask {
@@ -651,8 +687,11 @@ struct ConvertTask {
     progress: f32,
     message: String,
     started: Instant,
+    since_epoch: u64,
     channel_id: Option<String>,
     channel_name: Option<String>,
+    ledger_id: String,
+    url: String,
 }
 
 struct UpdateTask {
@@ -660,12 +699,17 @@ struct UpdateTask {
     channel_name: String,
     receiver: Receiver<downloader::UpdateEvent>,
     message: String,
+    ledger_id: String,
+    url: String,
+    since_epoch: u64,
+    convert: bool,
 }
 
 struct WatchViewData {
     post: Post,
     channel: Option<Channel>,
     up_next: Vec<Post>,
+    provenance: Option<manifest::PostRecord>,
 }
 
 struct SeshatApp {
@@ -680,6 +724,7 @@ struct SeshatApp {
     search: String,
     search_tokens: Vec<String>,
     category_cache: HashMap<Option<String>, Vec<Category>>,
+    filter_cache: Option<PostFilterCache>,
     dark: bool,
     accent_name: String,
     player: Option<PlayerKind>,
@@ -737,6 +782,16 @@ struct SeshatApp {
     watch_state: WatchState,
     watch_view_cache: Option<Arc<WatchViewData>>,
     last_progress_save: Instant,
+    ledger: ledger::DownloadLedger,
+    manifests: manifest::ManifestStore,
+    verify_task: Option<Receiver<manifest::VerifyEvent>>,
+    verify_progress: Option<(usize, usize, String)>,
+    verify_mode: VerifyMode,
+    last_verify: Option<manifest::VerifyReport>,
+    reason_edit: Option<(String, String, String)>,
+    health_cache: Option<HealthCache>,
+    pending_transform: Option<(String, u64)>,
+    last_scan: SystemTime,
     cache_size: u64,
     cache_size_check: Option<Receiver<u64>>,
     cache_size_checked: Instant,
@@ -746,20 +801,37 @@ struct SeshatApp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyMode {
+    Files,
+    Sources,
+}
+
+impl VerifyMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Files => "File verification",
+            Self::Sources => "Deep verification from raw Patreon JSON",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
     Library,
     Appearance,
     Playback,
     Cache,
+    Health,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Library,
         Self::Appearance,
         Self::Playback,
         Self::Cache,
+        Self::Health,
         Self::About,
     ];
 
@@ -769,6 +841,7 @@ impl SettingsTab {
             Self::Appearance => "Appearance",
             Self::Playback => "Playback",
             Self::Cache => "Cache",
+            Self::Health => "Health",
             Self::About => "About",
         }
     }
@@ -874,6 +947,7 @@ impl SeshatApp {
             search: String::new(),
             search_tokens: Vec::new(),
             category_cache: HashMap::new(),
+            filter_cache: None,
             dark,
             accent_name,
             player,
@@ -931,6 +1005,16 @@ impl SeshatApp {
             watch_state: WatchState::load(),
             watch_view_cache: None,
             last_progress_save: Instant::now(),
+            ledger: ledger::DownloadLedger::load(),
+            manifests: manifest::ManifestStore::new(),
+            verify_task: None,
+            verify_progress: None,
+            verify_mode: VerifyMode::Files,
+            last_verify: manifest::load_last_report(),
+            reason_edit: None,
+            health_cache: None,
+            pending_transform: None,
+            last_scan: SystemTime::now(),
             cache_size: 0,
             cache_size_check: None,
             cache_size_checked: Instant::now()
@@ -1017,6 +1101,84 @@ impl SeshatApp {
         self.notice = Some((message.into(), Instant::now()));
     }
 
+    fn diagnostics_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("Seshat Archive {}\n", env!("CARGO_PKG_VERSION")));
+        out.push_str(&format!("Archive folder: {}\n", self.data_dir.display()));
+        out.push_str(&format!("Cache folder: {}\n", self.cache_dir.display()));
+        out.push_str(&format!(
+            "PatreonDownloader: {}\n",
+            self.downloader_exe
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "not found".to_owned())
+        ));
+        out.push_str(&format!(
+            "FFmpeg: {}\n",
+            self.ffmpeg_exe
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "not found".to_owned())
+        ));
+        out.push_str(&format!(
+            "Library: {} channels, {} posts, {} videos\n",
+            self.catalog.channels.len(),
+            self.catalog.posts.len(),
+            self.catalog.videos().count()
+        ));
+        let scan_time = self
+            .last_scan
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|duration| format_unix(duration.as_secs()))
+            .unwrap_or_else(|_| "unknown".to_owned());
+        out.push_str(&format!("Last catalog scan: {scan_time}\n"));
+        match &self.last_verify {
+            Some(report) => out.push_str(&format!(
+                "Last verification: {} | {} | {} files checked\n",
+                format_unix(report.finished_at),
+                report.summary(),
+                report.checked
+            )),
+            None => out.push_str("Last verification: never\n"),
+        }
+        out.push_str(&format!(
+            "Download ledger: {} entries, {} needing attention, last seq {}\n",
+            self.ledger.entry_count(),
+            self.ledger.failure_count(),
+            self.ledger.last_seq()
+        ));
+        for entry in self.ledger.attention().iter().take(20) {
+            out.push_str(&format!(
+                "  {} | {} | seq {} | {} attempts | {} | {}\n",
+                format_unix(entry.at),
+                entry.status.label(),
+                entry.seq,
+                self.ledger.attempts_for_url(&entry.url),
+                entry.url,
+                entry.message
+            ));
+        }
+        out.push_str("Recent ledger activity:\n");
+        for entry in self.ledger.recent(10) {
+            out.push_str(&format!(
+                "  {} | seq {} | {} | {} | {}\n",
+                format_unix(entry.at),
+                entry.seq,
+                entry.status.label(),
+                entry.url,
+                entry.message
+            ));
+        }
+        out.push_str("State journal: library-state.jsonl (self_attested)\n");
+        out.push_str("Custody manifests: self_attested\n");
+        out.push_str(&format!(
+            "Quarantined files: {}\n",
+            count_quarantine_files(&self.data_dir)
+        ));
+        out.push_str("No cookies, tokens, or API keys are included.\n");
+        out
+    }
+
     fn persist_settings(&mut self) {
         if let Err(error) = save_settings(
             &self.data_dir,
@@ -1039,8 +1201,20 @@ impl SeshatApp {
                 let posts = catalog.posts.len();
                 self.catalog = catalog;
                 self.category_cache.clear();
+                self.filter_cache = None;
+                self.health_cache = None;
                 self.watch_view_cache = None;
                 self.error = None;
+                self.last_scan = SystemTime::now();
+                self.manifests.sync_catalog(&self.catalog);
+                if let Some((channel_id, since)) = self.pending_transform.take() {
+                    self.manifests.note_conversion(
+                        &self.catalog,
+                        &channel_id,
+                        since,
+                        manifest::TRANSFORM_COMMAND,
+                    );
+                }
                 if announce {
                     self.notify(format!(
                         "Rescanned: {channels} {} · {posts} posts",
@@ -1112,44 +1286,86 @@ impl SeshatApp {
     }
 
     fn filtered_posts(&self, channel_id: Option<&str>) -> Vec<&Post> {
-        let mut posts = self
+        let Some(cache) = self.filter_cache.as_ref() else {
+            return Vec::new();
+        };
+        if cache.channel.as_deref() != channel_id
+            || cache.filter != self.filter
+            || cache.sort != self.sort
+            || cache.search != self.search
+        {
+            return Vec::new();
+        }
+        cache
+            .indices
+            .iter()
+            .filter_map(|index| self.catalog.posts.get(*index))
+            .collect()
+    }
+
+    fn filtered_count(&self, channel_id: Option<&str>) -> usize {
+        let Some(cache) = self.filter_cache.as_ref() else {
+            return 0;
+        };
+        if cache.channel.as_deref() != channel_id
+            || cache.filter != self.filter
+            || cache.sort != self.sort
+            || cache.search != self.search
+        {
+            return 0;
+        }
+        cache.indices.len()
+    }
+
+    fn ensure_filter_cache(&mut self, channel_id: Option<&str>) {
+        let fresh = self.filter_cache.as_ref().is_some_and(|cache| {
+            cache.channel.as_deref() == channel_id
+                && cache.filter == self.filter
+                && cache.sort == self.sort
+                && cache.search == self.search
+        });
+        if fresh {
+            return;
+        }
+
+        let mut indices = self
             .catalog
             .posts
             .iter()
-            .filter(|post| channel_id.is_none_or(|id| post.channel_id == id))
-            .filter(|post| self.filter.matches(post))
-            .filter(|post| {
+            .enumerate()
+            .filter(|(_, post)| channel_id.is_none_or(|id| post.channel_id == id))
+            .filter(|(_, post)| self.filter.matches(post))
+            .filter(|(_, post)| {
                 self.search_tokens
                     .iter()
                     .all(|token| post.search_text.contains(token))
             })
+            .map(|(index, _)| index)
             .collect::<Vec<_>>();
 
         match self.sort {
             Sort::Newest => {}
-            Sort::Oldest => posts.reverse(),
-            Sort::Longest => posts.sort_by(|a, b| {
-                b.duration
-                    .partial_cmp(&a.duration)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.published_at.cmp(&a.published_at))
-            }),
+            Sort::Oldest => indices.reverse(),
+            Sort::Longest => {
+                let posts = &self.catalog.posts;
+                indices.sort_by(|a, b| {
+                    let a = &posts[*a];
+                    let b = &posts[*b];
+                    b.duration
+                        .partial_cmp(&a.duration)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.published_at.cmp(&a.published_at))
+                });
+            }
         }
-        posts
-    }
 
-    fn filtered_count(&self, channel_id: Option<&str>) -> usize {
-        self.catalog
-            .posts
-            .iter()
-            .filter(|post| channel_id.is_none_or(|id| post.channel_id == id))
-            .filter(|post| self.filter.matches(post))
-            .filter(|post| {
-                self.search_tokens
-                    .iter()
-                    .all(|token| post.search_text.contains(token))
-            })
-            .count()
+        self.filter_cache = Some(PostFilterCache {
+            channel: channel_id.map(str::to_owned),
+            filter: self.filter.clone(),
+            sort: self.sort,
+            search: self.search.clone(),
+            indices,
+        });
     }
 
     fn prefers_embedded(&self) -> bool {
@@ -1601,6 +1817,12 @@ impl SeshatApp {
         let mut check_updates = false;
         let mut download_update = false;
         let mut start_install = false;
+        let mut verify_archive = false;
+        let mut deep_verify_archive = false;
+        let mut retry_download: Option<(String, String)> = None;
+        let mut dismiss_download: Option<String> = None;
+        let mut copy_diagnostics = false;
+        let mut export_diagnostics = false;
 
         egui::Modal::new(egui::Id::unique("seshat-settings-modal"))
             .backdrop_color(Color32::from_black_alpha(185))
@@ -1971,6 +2193,298 @@ impl SeshatApp {
                                         .color(visuals.weak_text_color()),
                                     ).wrap());
                                 }
+                                SettingsTab::Health => {
+                                    settings_header(ui, SettingsTab::Health, &visuals);
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Verify the archive, not just the tasks")
+                                            .size(13.0)
+                                            .strong(),
+                                    ));
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "Seshat re-reads every tracked file, compares size and SHA-256 against the custody manifest, and reports anything missing or changed.",
+                                        )
+                                        .size(11.5)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    ui.add_space(10.0);
+                                    if let Some((checked, total, path)) = &self.verify_progress {
+                                        let fraction = if *total == 0 {
+                                            0.0
+                                        } else {
+                                            *checked as f32 / *total as f32
+                                        };
+                                        thin_progress_bar(
+                                            ui,
+                                            fraction,
+                                            &format!(
+                                                "{}: {checked} of {total}",
+                                                self.verify_mode.label()
+                                            ),
+                                            None,
+                                        );
+                                        if !path.is_empty() {
+                                            ui.add(egui::Label::new(
+                                                RichText::new(path)
+                                                    .size(10.5)
+                                                    .color(visuals.weak_text_color()),
+                                            ).truncate());
+                                        }
+                                    } else {
+                                        let can_verify = !self.catalog.posts.is_empty();
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    can_verify,
+                                                    egui::Button::new("Verify files"),
+                                                )
+                                                .clicked()
+                                            {
+                                                verify_archive = true;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    self.data_dir.is_dir(),
+                                                    egui::Button::new("Deep verify"),
+                                                )
+                                                .on_hover_text(
+                                                    "Rebuild the expected video list from raw Patreon JSON and compare it with the archive, without trusting the catalog.",
+                                                )
+                                                .clicked()
+                                            {
+                                                deep_verify_archive = true;
+                                            }
+                                        });
+                                    }
+                                    if let Some(report) = &self.last_verify {
+                                        ui.add_space(8.0);
+                                        ui.add(egui::Label::new(
+                                            RichText::new(format!(
+                                                "Last check {} | {}",
+                                                format_unix(report.finished_at),
+                                                report.summary()
+                                            ))
+                                            .size(11.5)
+                                            .color(visuals.weak_text_color()),
+                                        ).wrap());
+                                        for issue in report.issues.iter().take(4) {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{}: {} ({})",
+                                                        issue.title, issue.problem, issue.kind
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(214, 170, 92)),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        if report.has_issues() && report.issues.len() > 4 {
+                                            ui.add(egui::Label::new(
+                                                RichText::new(format!(
+                                                    "...and {} more issues",
+                                                    report.issues.len() - 4
+                                                ))
+                                                .size(11.0)
+                                                .color(visuals.weak_text_color()),
+                                            ));
+                                        }
+                                    }
+                                    ui.add_space(14.0);
+                                    ui.separator();
+                                    ui.add_space(10.0);
+                                    let failures = self.ledger.attention();
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "Downloads needing attention ({})",
+                                            failures.len()
+                                        ))
+                                        .size(13.0)
+                                        .strong(),
+                                    ));
+                                    if failures.is_empty() {
+                                        ui.add(egui::Label::new(
+                                            RichText::new(
+                                                "No failed downloads are waiting. The ledger still records every attempt.",
+                                            )
+                                            .size(11.5)
+                                            .color(visuals.weak_text_color()),
+                                        ).wrap());
+                                    }
+                                    for entry in failures.iter().take(3) {
+                                        let attempts = self.ledger.attempts_for_url(&entry.url);
+                                        Frame::NONE
+                                            .fill(visuals.widgets.inactive.bg_fill)
+                                            .corner_radius(9.0)
+                                            .inner_margin(Margin::symmetric(11, 9))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    ui.add(egui::Label::new(
+                                                        RichText::new(entry.status.label())
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(226, 112, 112)),
+                                                    ));
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(truncate(&entry.url, 72))
+                                                                .size(11.0)
+                                                                .color(visuals.weak_text_color()),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                                ui.add(egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{} | {} attempt{}",
+                                                        &entry.message,
+                                                        attempts,
+                                                        if attempts == 1 { "" } else { "s" }
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(visuals.weak_text_color()),
+                                                ).wrap());
+                                                if let Some(cause) = &entry.caused_by {
+                                                    ui.add(egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "caused by {} ({})",
+                                                            cause.row_id, cause.link_author
+                                                        ))
+                                                        .size(10.0)
+                                                        .color(visuals.weak_text_color()),
+                                                    ));
+                                                }
+                                                ui.add_space(5.0);
+                                                ui.horizontal(|ui| {
+                                                    if ui.button("Retry").clicked() {
+                                                        retry_download = Some((
+                                                            entry.url.clone(),
+                                                            entry.id.clone(),
+                                                        ));
+                                                    }
+                                                    if ui.button("Dismiss").clicked() {
+                                                        dismiss_download =
+                                                            Some(entry.url.clone());
+                                                    }
+                                                    ui.add(egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{} | {}",
+                                                            format_unix(entry.at),
+                                                            entry
+                                                                .channel_name
+                                                                .as_deref()
+                                                                .unwrap_or("unknown channel")
+                                                        ))
+                                                        .size(10.0)
+                                                        .color(visuals.weak_text_color()),
+                                                    ));
+                                                });
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                    if failures.len() > 3 {
+                                        ui.add(egui::Label::new(
+                                            RichText::new(format!(
+                                                "...and {} more failed attempts",
+                                                failures.len() - 3
+                                            ))
+                                            .size(11.0)
+                                            .color(visuals.weak_text_color()),
+                                        ));
+                                    }
+                                    let stale = self
+                                        .health_cache
+                                        .as_ref()
+                                        .map(|cache| cache.stale.as_slice())
+                                        .unwrap_or(&[]);
+                                    if !stale.is_empty() {
+                                        ui.add_space(10.0);
+                                        ui.add(egui::Label::new(
+                                            RichText::new("Stale auto-update channels")
+                                                .size(12.0)
+                                                .strong(),
+                                        ));
+                                        for (name, last) in stale.iter().take(3) {
+                                            ui.add(egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} | last success: {}",
+                                                    name,
+                                                    last.map(format_unix)
+                                                        .unwrap_or_else(|| "never".to_owned())
+                                                ))
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(214, 170, 92)),
+                                            ));
+                                        }
+                                        if stale.len() > 3 {
+                                            ui.add(egui::Label::new(
+                                                RichText::new(format!(
+                                                    "...and {} more stale channels",
+                                                    stale.len() - 3
+                                                ))
+                                                .size(10.5)
+                                                .color(visuals.weak_text_color()),
+                                            ));
+                                        }
+                                    }
+                                    ui.add_space(10.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Diagnostics").size(13.0).strong(),
+                                    ));
+                                    let last_download = self
+                                        .ledger
+                                        .last_status(ledger::LedgerStatus::Downloaded)
+                                        .map(|entry| format_unix(entry.at))
+                                        .unwrap_or_else(|| "never".to_owned());
+                                    let last_conversion = self
+                                        .ledger
+                                        .last_status(ledger::LedgerStatus::Converted)
+                                        .map(|entry| format_unix(entry.at))
+                                        .unwrap_or_else(|| "never".to_owned());
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "Last download: {last_download} | last conversion: {last_conversion}"
+                                        ))
+                                        .size(11.5)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                    let quarantine = self
+                                        .health_cache
+                                        .as_ref()
+                                        .map(|cache| cache.quarantine)
+                                        .unwrap_or(0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!(
+                                            "Quarantined files: {quarantine} | ledger entries: {}",
+                                            self.ledger.entry_count()
+                                        ))
+                                        .size(11.5)
+                                        .color(visuals.weak_text_color()),
+                                    ));
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Copy diagnostics").clicked() {
+                                            copy_diagnostics = true;
+                                        }
+                                        if ui.button("Export diagnostics").clicked() {
+                                            export_diagnostics = true;
+                                        }
+                                        if ui.button("Open archive folder").clicked() {
+                                            open_in_explorer(&self.data_dir);
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.add(egui::Label::new(
+                                        RichText::new(
+                                            "The bundle records paths, versions, recent failures, and verification results. It never includes cookies, tokens, or API keys.",
+                                        )
+                                        .size(10.5)
+                                        .color(visuals.weak_text_color()),
+                                    ).wrap());
+                                }
                                 SettingsTab::About => {
                                     settings_header(ui, SettingsTab::About, &visuals);
                                     ui.add_space(10.0);
@@ -2221,6 +2735,34 @@ impl SeshatApp {
         if start_install {
             self.install_update(ctx);
         }
+        if verify_archive {
+            self.start_verify();
+        }
+        if deep_verify_archive {
+            self.start_deep_verify();
+        }
+        if let Some((url, cause)) = retry_download {
+            self.begin_download_caused(&url, true, Some(&cause));
+        }
+        if let Some(url) = dismiss_download {
+            self.ledger.dismiss(&url);
+            self.notify("Removed from the attention queue.");
+        }
+        if copy_diagnostics {
+            ctx.copy_text(self.diagnostics_text());
+            self.notify("Diagnostics copied to the clipboard.");
+        }
+        if export_diagnostics {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("seshat-diagnostics.txt")
+                .save_file()
+            {
+                match fs::write(&path, self.diagnostics_text()) {
+                    Ok(()) => self.notify(format!("Diagnostics written to {}.", path.display())),
+                    Err(error) => self.notify(format!("Could not write diagnostics: {error}")),
+                }
+            }
+        }
         if close {
             self.settings_open = false;
         }
@@ -2262,15 +2804,10 @@ impl SeshatApp {
 
         if let Some(task) = self.run_task.take() {
             active = true;
-            let mut finished = None;
-            while let Ok(event) = task.receiver.try_recv() {
-                match event {
-                    downloader::RunEvent::Done(result) => {
-                        finished = Some(result);
-                        break;
-                    }
-                }
-            }
+            let finished = match task.receiver.try_recv() {
+                Ok(downloader::RunEvent::Done(result)) => Some(result),
+                Err(_) => None,
+            };
             if let Some(result) = finished {
                 match result {
                     Ok(target) => {
@@ -2283,6 +2820,15 @@ impl SeshatApp {
                             .channel(&channel_id)
                             .map(|channel| channel.name.clone())
                             .unwrap_or_else(|| channel_id.clone());
+                        self.ledger.finish(
+                            &task.ledger_id,
+                            &task.url,
+                            Some(channel_id.clone()),
+                            Some(channel_name.clone()),
+                            task.convert,
+                            ledger::LedgerStatus::Downloaded,
+                            "Downloaded",
+                        );
                         let archival = task.convert || self.archival_channels.contains(&channel_id);
                         if archival {
                             if let Some(ffmpeg) = self.ffmpeg_exe.clone() {
@@ -2297,10 +2843,22 @@ impl SeshatApp {
                                     progress: 0.0,
                                     message: "Preparing conversion...".to_owned(),
                                     started: Instant::now(),
+                                    since_epoch: manifest::now_epoch(),
                                     channel_id: Some(channel_id),
                                     channel_name: Some(channel_name),
+                                    ledger_id: task.ledger_id.clone(),
+                                    url: task.url.clone(),
                                 });
                             } else {
+                                self.ledger.finish(
+                                    &task.ledger_id,
+                                    &task.url,
+                                    Some(channel_id),
+                                    Some(channel_name),
+                                    true,
+                                    ledger::LedgerStatus::Failed,
+                                    "FFmpeg was not found, so the download was not archived",
+                                );
                                 self.notify(
                                     "Download complete. FFmpeg was not found, so streams were not converted.",
                                 );
@@ -2312,7 +2870,17 @@ impl SeshatApp {
                         }
                     }
                     Err(error) => {
-                        self.notify(friendly_download_error(error));
+                        let message = friendly_download_error(error);
+                        self.ledger.finish(
+                            &task.ledger_id,
+                            &task.url,
+                            None,
+                            None,
+                            task.convert,
+                            ledger::LedgerStatus::Failed,
+                            message.clone(),
+                        );
+                        self.notify(message);
                         self.reload(false);
                     }
                 }
@@ -2338,16 +2906,26 @@ impl SeshatApp {
             }
             if let Some(result) = finished {
                 let channel_name = task.channel_name.clone();
+                let channel_id = task.channel_id.clone();
                 match result {
                     Ok(0) => {
-                        if let Some(name) = channel_name {
+                        if let Some(name) = channel_name.clone() {
                             self.notify(format!("{name}: no temporary streams needed conversion."));
                         } else {
                             self.notify("Download complete. No new streams needed conversion.");
                         }
+                        self.ledger.finish(
+                            &task.ledger_id,
+                            &task.url,
+                            channel_id,
+                            channel_name,
+                            true,
+                            ledger::LedgerStatus::Downloaded,
+                            "Downloaded; no conversion was needed",
+                        );
                     }
                     Ok(count) => {
-                        if let Some(name) = channel_name {
+                        if let Some(name) = channel_name.clone() {
                             self.notify(format!(
                                 "Archived {count} {} for {name}; temporary files removed.",
                                 if count == 1 { "stream" } else { "streams" }
@@ -2358,8 +2936,31 @@ impl SeshatApp {
                                 if count == 1 { "stream" } else { "streams" }
                             ));
                         }
+                        self.ledger.finish(
+                            &task.ledger_id,
+                            &task.url,
+                            channel_id.clone(),
+                            channel_name,
+                            true,
+                            ledger::LedgerStatus::Converted,
+                            format!("Converted {count} stream(s)"),
+                        );
+                        if let Some(channel_id) = channel_id {
+                            self.pending_transform = Some((channel_id, task.since_epoch));
+                        }
                     }
-                    Err(error) => self.notify(error),
+                    Err(error) => {
+                        self.ledger.finish(
+                            &task.ledger_id,
+                            &task.url,
+                            channel_id,
+                            channel_name,
+                            true,
+                            ledger::LedgerStatus::Failed,
+                            error.clone(),
+                        );
+                        self.notify(error);
+                    }
                 }
                 self.reload(false);
                 self.start_next_update();
@@ -2381,19 +2982,52 @@ impl SeshatApp {
                 }
             }
             if let Some(result) = finished {
-                let _ = task.channel_id;
                 match result {
-                    Ok(0) => self.notify(format!("{} is up to date.", task.channel_name)),
-                    Ok(count) => self.notify(format!(
-                        "Updated {}; archived {count} new {}.",
-                        task.channel_name,
-                        if count == 1 { "stream" } else { "streams" }
-                    )),
-                    Err(error) => self.notify(format!(
-                        "{}: {}",
-                        task.channel_name,
-                        friendly_download_error(error)
-                    )),
+                    Ok(0) => {
+                        self.ledger.finish(
+                            &task.ledger_id,
+                            &task.url,
+                            Some(task.channel_id.clone()),
+                            Some(task.channel_name.clone()),
+                            task.convert,
+                            ledger::LedgerStatus::Downloaded,
+                            "Checked; already up to date",
+                        );
+                        self.notify(format!("{} is up to date.", task.channel_name));
+                    }
+                    Ok(count) => {
+                        self.ledger.finish(
+                            &task.ledger_id,
+                            &task.url,
+                            Some(task.channel_id.clone()),
+                            Some(task.channel_name.clone()),
+                            task.convert,
+                            ledger::LedgerStatus::Converted,
+                            format!("Archived {count} new stream(s)"),
+                        );
+                        if count > 0 {
+                            self.pending_transform =
+                                Some((task.channel_id.clone(), task.since_epoch));
+                        }
+                        self.notify(format!(
+                            "Updated {}; archived {count} new {}.",
+                            task.channel_name,
+                            if count == 1 { "stream" } else { "streams" }
+                        ));
+                    }
+                    Err(error) => {
+                        let message = friendly_download_error(error);
+                        self.ledger.finish(
+                            &task.ledger_id,
+                            &task.url,
+                            Some(task.channel_id.clone()),
+                            Some(task.channel_name.clone()),
+                            task.convert,
+                            ledger::LedgerStatus::Failed,
+                            message.clone(),
+                        );
+                        self.notify(format!("{}: {}", task.channel_name, message));
+                    }
                 }
                 self.reload(false);
                 self.start_next_update();
@@ -2537,6 +3171,7 @@ impl SeshatApp {
             || self.settings_open
             || self.download_open
             || self.channel_settings.is_some()
+            || self.reason_edit.is_some()
             || self.delete_channel.is_some()
             || self.update_dismissed
         {
@@ -2687,6 +3322,47 @@ impl SeshatApp {
         self.start_next_update();
     }
 
+    fn begin_download(&mut self, url: &str, convert: bool) {
+        self.begin_download_caused(url, convert, None);
+    }
+
+    fn begin_download_caused(&mut self, url: &str, convert: bool, cause_row: Option<&str>) {
+        let url = url.trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        if self.run_task.is_some() || self.convert_task.is_some() || self.update_task.is_some() {
+            self.notify("Another download is still running.");
+            return;
+        }
+        let Some(exe) = self.downloader_exe.clone() else {
+            self.notify("PatreonDownloader is not installed yet.");
+            return;
+        };
+        let _ = fs::create_dir_all(&self.data_dir);
+        let known_channels = self
+            .catalog
+            .channels
+            .iter()
+            .map(|channel| (channel.id.clone(), channel.name.clone()))
+            .collect();
+        let caused_by = cause_row.and_then(|id| self.ledger.cause_for(id, "retry-handler"));
+        let ledger_id = self.ledger.start_caused(&url, convert, caused_by);
+        self.notify("Starting download...");
+        self.run_task = Some(RunTask {
+            receiver: downloader::start_download(
+                exe,
+                url.clone(),
+                self.data_dir.clone(),
+                known_channels,
+            ),
+            convert,
+            started: SystemTime::now(),
+            ledger_id,
+            url,
+        });
+    }
+
     fn start_next_update(&mut self) {
         if self.update_task.is_some()
             || self.run_task.is_some()
@@ -2712,18 +3388,19 @@ impl SeshatApp {
                 None
             };
             let channel_path = self.data_dir.join(&channel.id);
-            let receiver = downloader::start_channel_update(
-                exe,
-                channel_posts_url(&channel.patreon_url),
-                channel_path,
-                ffmpeg,
-                convert,
-            );
+            let url = channel_posts_url(&channel.patreon_url);
+            let ledger_id = self.ledger.start(&url, convert);
+            let receiver =
+                downloader::start_channel_update(exe, url.clone(), channel_path, ffmpeg, convert);
             self.update_task = Some(UpdateTask {
                 channel_id: id,
                 channel_name: channel.name.clone(),
                 receiver,
                 message: "Checking for new releases...".to_owned(),
+                ledger_id,
+                url,
+                since_epoch: manifest::now_epoch(),
+                convert,
             });
             self.notify(format!("Checking {} for new releases...", channel.name));
             return;
@@ -2741,8 +3418,20 @@ impl SeshatApp {
                 self.catalog_loading = false;
                 self.catalog_load = None;
                 self.category_cache.clear();
+                self.filter_cache = None;
+                self.health_cache = None;
                 self.watch_view_cache = None;
                 self.error = None;
+                self.last_scan = SystemTime::now();
+                self.manifests.sync_catalog(&self.catalog);
+                if let Some((channel_id, since)) = self.pending_transform.take() {
+                    self.manifests.note_conversion(
+                        &self.catalog,
+                        &channel_id,
+                        since,
+                        manifest::TRANSFORM_COMMAND,
+                    );
+                }
                 write_ready_marker();
                 ctx.request_repaint();
             }
@@ -2750,6 +3439,9 @@ impl SeshatApp {
                 self.catalog = Catalog::default();
                 self.catalog_loading = false;
                 self.catalog_load = None;
+                self.category_cache.clear();
+                self.filter_cache = None;
+                self.health_cache = None;
                 self.error = Some(error.clone());
                 self.notify(error);
             }
@@ -2762,6 +3454,107 @@ impl SeshatApp {
                 self.notify("Could not finish loading the archive.");
             }
             None => {}
+        }
+    }
+
+    fn refresh_health_cache(&mut self, force: bool) {
+        if !force {
+            if let Some(cache) = &self.health_cache {
+                if cache.checked.elapsed() < Duration::from_secs(15) {
+                    return;
+                }
+            }
+        }
+        let now = manifest::now_epoch();
+        let stale = self
+            .catalog
+            .channels
+            .iter()
+            .filter(|channel| self.auto_update_channels.contains(&channel.id))
+            .filter_map(|channel| {
+                let last = self.ledger.last_success_for_channel(&channel.id);
+                let age = last
+                    .as_ref()
+                    .map(|entry| now.saturating_sub(entry.at))
+                    .unwrap_or(u64::MAX);
+                (age > 7 * 86_400).then(|| (channel.name.clone(), last.map(|entry| entry.at)))
+            })
+            .collect::<Vec<_>>();
+        self.health_cache = Some(HealthCache {
+            checked: Instant::now(),
+            quarantine: count_quarantine_files(&self.data_dir),
+            stale,
+        });
+    }
+
+    fn start_verify(&mut self) {
+        if self.verify_task.is_some() {
+            self.notify("Verification is already running.");
+            return;
+        }
+        if self.catalog.posts.is_empty() {
+            self.notify("There is nothing in the archive to verify.");
+            return;
+        }
+        self.verify_mode = VerifyMode::Files;
+        self.verify_progress = Some((0, 0, String::new()));
+        self.verify_task = Some(manifest::start_verify(
+            self.manifests.clone(),
+            self.catalog.clone(),
+        ));
+        self.notify("Verifying archive files...");
+    }
+
+    fn start_deep_verify(&mut self) {
+        if self.verify_task.is_some() {
+            self.notify("Verification is already running.");
+            return;
+        }
+        self.verify_mode = VerifyMode::Sources;
+        self.verify_progress = Some((0, 0, String::new()));
+        self.verify_task = Some(manifest::start_deep_verify(
+            self.manifests.clone(),
+            self.data_dir.clone(),
+        ));
+        self.notify("Checking the archive against the raw Patreon JSON...");
+    }
+
+    fn poll_verify(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.verify_task.take() else {
+            return;
+        };
+        let mut done = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(manifest::VerifyEvent::Progress {
+                    checked,
+                    total,
+                    path,
+                }) => {
+                    self.verify_progress = Some((checked, total, path));
+                }
+                Ok(manifest::VerifyEvent::Done { report, store }) => {
+                    self.manifests = store;
+                    self.watch_view_cache = None;
+                    self.notify(report.summary());
+                    self.last_verify = Some(report);
+                    self.health_cache = None;
+                    self.verify_progress = None;
+                    done = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.notify("Verification stopped unexpectedly.");
+                    self.verify_progress = None;
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if !done {
+            ctx.request_repaint_after(Duration::from_millis(150));
+            self.verify_task = Some(receiver);
         }
     }
 
@@ -3433,23 +4226,8 @@ impl SeshatApp {
             }
         }
         if start_download {
-            if let Some(exe) = self.downloader_exe.clone() {
-                let _ = fs::create_dir_all(&self.data_dir);
-                let known_channels = channels
-                    .iter()
-                    .map(|(id, name, _, _)| (id.clone(), name.clone()))
-                    .collect();
-                self.run_task = Some(RunTask {
-                    receiver: downloader::start_download(
-                        exe,
-                        self.download_url.trim().to_owned(),
-                        self.data_dir.clone(),
-                        known_channels,
-                    ),
-                    convert: self.download_convert,
-                    started: SystemTime::now(),
-                });
-            }
+            let url = self.download_url.clone();
+            self.begin_download(&url, self.download_convert);
         }
         if open_github {
             ctx.open_url(OpenUrl::new_tab(downloader::DOWNLOADER_REPO));
@@ -3463,6 +4241,83 @@ impl SeshatApp {
         }
         if close {
             self.download_open = false;
+        }
+    }
+
+    fn reason_modal(&mut self, ctx: &egui::Context) {
+        let Some((post_id, channel_id, mut draft)) = self.reason_edit.take() else {
+            return;
+        };
+        let theme = if self.dark { Theme::Dark } else { Theme::Light };
+        let visuals = ctx.style_of(theme).visuals.clone();
+        let mut save = false;
+        let mut cancel = false;
+
+        egui::Modal::new(egui::Id::unique("seshat-reason-modal"))
+            .backdrop_color(Color32::from_black_alpha(185))
+            .frame(
+                Frame::NONE
+                    .fill(visuals.window_fill)
+                    .corner_radius(16.0)
+                    .inner_margin(Margin::symmetric(24, 20))
+                    .stroke(Stroke::new(
+                        1.0,
+                        visuals.widgets.noninteractive.bg_stroke.color,
+                    )),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(
+                        RichText::new("Why this mattered").size(21.0).strong(),
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if modal_close_button(ui).on_hover_text("Close").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "This is the human reason, not the machine result. Leave it blank to keep it explicitly unrecorded; Seshat will not invent one.",
+                        )
+                        .size(11.5)
+                        .color(visuals.weak_text_color()),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                ui.add(
+                    TextEdit::multiline(&mut draft)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Saved because it named the failure mode I was looking for..."),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if update_primary_button(ui, "Save reason", self.dark).clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if save {
+            if self
+                .manifests
+                .set_human_reason(&channel_id, &post_id, &draft)
+            {
+                self.watch_view_cache = None;
+                self.notify("Custody reason saved.");
+            } else {
+                self.notify("Could not update the custody record for that post.");
+            }
+        } else if !cancel {
+            self.reason_edit = Some((post_id, channel_id, draft));
         }
     }
 
@@ -3853,13 +4708,18 @@ impl SeshatApp {
         }
         if run_conversion {
             if let Some(ffmpeg) = self.ffmpeg_exe.clone() {
+                let conversion_url = channel_posts_url(&channel.patreon_url);
+                let ledger_id = self.ledger.start(&conversion_url, true);
                 self.convert_task = Some(ConvertTask {
                     receiver: downloader::start_channel_conversion(channel_path.clone(), ffmpeg),
                     progress: 0.0,
                     message: "Preparing conversion...".to_owned(),
                     started: Instant::now(),
+                    since_epoch: manifest::now_epoch(),
                     channel_id: Some(id.clone()),
                     channel_name: Some(channel.name.clone()),
+                    ledger_id,
+                    url: conversion_url,
                 });
             }
         }
@@ -4127,10 +4987,14 @@ impl SeshatApp {
     fn home(&mut self, ui: &mut Ui) {
         if self.search.is_empty() {
             self.archive_hero(ui);
+            self.attention_panel(ui);
             self.continue_watching(ui);
         }
 
-        self.toolbar(ui, "Latest", self.filtered_count(None));
+        self.ensure_filter_cache(None);
+        let count = self.filtered_count(None);
+        self.toolbar(ui, "Latest", count);
+        self.ensure_filter_cache(None);
         let posts = self.filtered_posts(None);
         let mut open = None;
         let mut bookmark = None;
@@ -4142,6 +5006,112 @@ impl SeshatApp {
             self.toggle_bookmark(&id);
         }
         self.footer(ui);
+    }
+
+    fn attention_panel(&mut self, ui: &mut Ui) {
+        let failures = self.ledger.attention();
+        if failures.is_empty() {
+            return;
+        }
+        let mut retry: Option<(String, bool, String)> = None;
+        let mut dismiss: Option<String> = None;
+        let mut open_health = false;
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(
+                RichText::new("Needs attention").size(18.0).strong(),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Open Health").clicked() {
+                    open_health = true;
+                }
+                ui.add(egui::Label::new(
+                    RichText::new(format!("{} failed", failures.len()))
+                        .size(10.5)
+                        .color(ui.visuals().weak_text_color()),
+                ));
+            });
+        });
+        ui.add(egui::Label::new(
+            RichText::new(
+                "These attempts did not produce a verified artifact. Retry, or dismiss them once handled.",
+            )
+            .size(11.5)
+            .color(ui.visuals().weak_text_color()),
+        ).wrap());
+        ui.add_space(7.0);
+        for entry in failures.iter().take(2) {
+            let attempts = self.ledger.attempts_for_url(&entry.url);
+            Frame::NONE
+                .fill(ui.visuals().widgets.inactive.bg_fill)
+                .corner_radius(10.0)
+                .inner_margin(Margin::symmetric(13, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(
+                            RichText::new(entry.status.label())
+                                .size(11.0)
+                                .strong()
+                                .color(Color32::from_rgb(226, 112, 112)),
+                        ));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate(&entry.url, 96))
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} | {} attempt{}",
+                                &entry.message,
+                                attempts,
+                                if attempts == 1 { "" } else { "s" }
+                            ))
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Retry").clicked() {
+                            retry = Some((entry.url.clone(), entry.convert, entry.id.clone()));
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            dismiss = Some(entry.url.clone());
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        if failures.len() > 2 {
+            ui.add(egui::Label::new(
+                RichText::new(format!(
+                    "...and {} more. Open Health for the full ledger.",
+                    failures.len() - 2
+                ))
+                .size(10.5)
+                .color(ui.visuals().weak_text_color()),
+            ));
+        }
+
+        if let Some((url, convert, cause)) = retry {
+            self.begin_download_caused(&url, convert, Some(&cause));
+        }
+        if let Some(url) = dismiss {
+            self.ledger.dismiss(&url);
+            self.notify("Removed from the attention queue.");
+        }
+        if open_health {
+            self.settings_tab = SettingsTab::Health;
+            self.settings_open = true;
+        }
     }
 
     fn continue_watching(&mut self, ui: &mut Ui) {
@@ -4300,11 +5270,10 @@ impl SeshatApp {
         };
 
         self.channel_hero(ui, &channel);
-        self.toolbar(
-            ui,
-            "Latest from this channel",
-            self.filtered_count(Some(channel_id)),
-        );
+        self.ensure_filter_cache(Some(channel_id));
+        let count = self.filtered_count(Some(channel_id));
+        self.toolbar(ui, "Latest from this channel", count);
+        self.ensure_filter_cache(Some(channel_id));
         let posts = self.filtered_posts(Some(channel_id));
         let mut open = None;
         let mut bookmark = None;
@@ -4860,10 +5829,7 @@ impl SeshatApp {
                 for (index, channel) in channels.iter().enumerate() {
                     let latest = self
                         .catalog
-                        .posts
-                        .iter()
-                        .filter(|post| post.channel_id == channel.id)
-                        .take(4)
+                        .latest_for_channel(&channel.id, 4)
                         .collect::<Vec<_>>();
                     if channel_card(ui, channel, &latest, card_width) {
                         next_view = Some(View::Channel(channel.id.clone()));
@@ -5008,6 +5974,7 @@ impl SeshatApp {
         }
         let post = self.catalog.post(post_id)?.clone();
         let channel = self.catalog.channel_for_post(&post).cloned();
+        let provenance = self.manifests.post_record(&post.channel_id, &post.id);
         let up_next = if post.kind == PostKind::Image {
             Vec::new()
         } else {
@@ -5025,6 +5992,7 @@ impl SeshatApp {
             post,
             channel,
             up_next,
+            provenance,
         });
         self.watch_view_cache = Some(data.clone());
         Some(data)
@@ -5054,6 +6022,7 @@ impl SeshatApp {
         let mut next_view = None;
         let mut play = false;
         let mut toggle_bookmark = false;
+        let mut edit_reason = false;
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -5141,6 +6110,21 @@ impl SeshatApp {
                                 );
                             }
                         });
+                    ui.add_space(12.0);
+                    match &data.provenance {
+                        Some(record) => {
+                            edit_reason = provenance_panel(ui, record);
+                        }
+                        None => {
+                            ui.add(egui::Label::new(
+                                RichText::new(
+                                    "No custody record yet. Rescan the archive to build one.",
+                                )
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                            ));
+                        }
+                    }
                 },
             );
 
@@ -5214,6 +6198,17 @@ impl SeshatApp {
 
         if toggle_bookmark {
             self.toggle_bookmark(&post.id);
+        }
+        if edit_reason {
+            if let Some(record) = &data.provenance {
+                let draft = if record.human_reason.is_empty() || record.human_reason == "unrecorded"
+                {
+                    String::new()
+                } else {
+                    record.human_reason.clone()
+                };
+                self.reason_edit = Some((post.id.clone(), post.channel_id.clone(), draft));
+            }
         }
         if play {
             self.play_post(post_id);
@@ -6096,6 +7091,7 @@ impl eframe::App for SeshatApp {
         if self.settings_open
             || self.download_open
             || self.channel_settings.is_some()
+            || self.reason_edit.is_some()
             || self.delete_channel.is_some()
         {
             if let Some(player) = self.embedded.as_ref() {
@@ -6166,6 +7162,7 @@ impl eframe::App for SeshatApp {
                     if self.settings_open
                         || self.download_open
                         || self.channel_settings.is_some()
+                        || self.reason_edit.is_some()
                         || self.delete_channel.is_some()
                     {
                         return;
@@ -6201,11 +7198,16 @@ impl eframe::App for SeshatApp {
         }
 
         self.poll_download_tasks(&ctx);
+        self.poll_verify(&ctx);
         self.poll_update_tasks(&ctx);
+        if self.settings_open && self.settings_tab == SettingsTab::Health {
+            self.refresh_health_cache(false);
+        }
         self.toast(&ctx);
         self.settings_modal(&ctx);
         self.download_modal(&ctx);
         self.channel_settings_modal(&ctx);
+        self.reason_modal(&ctx);
         self.delete_channel_modal(&ctx);
         self.update_banner(&ctx);
         self.tour_modal(&ctx);
@@ -6386,6 +7388,241 @@ fn format_eta(progress: f32, started: Instant) -> Option<String> {
     } else {
         format!("{}h {:02}m left", remaining / 3600, (remaining % 3600) / 60)
     })
+}
+
+fn format_unix(epoch: u64) -> String {
+    if epoch == 0 {
+        return "never".to_owned();
+    }
+    let days = (epoch / 86_400) as i64;
+    let seconds = epoch % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        seconds / 3600,
+        (seconds % 3600) / 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+fn count_quarantine_files(data_dir: &Path) -> usize {
+    let Ok(channels) = fs::read_dir(data_dir) else {
+        return 0;
+    };
+    let mut total = 0;
+    for channel in channels.flatten() {
+        if !channel.path().is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(channel.path().join("quarantine")) else {
+            continue;
+        };
+        total += files
+            .flatten()
+            .filter(|entry| entry.path().is_file())
+            .count();
+    }
+    total
+}
+
+fn format_bytes(size: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let size = size as f64;
+    if size >= GIB {
+        format!("{:.2} GB", size / GIB)
+    } else if size >= MIB {
+        format!("{:.1} MB", size / MIB)
+    } else if size >= KIB {
+        format!("{:.1} KB", size / KIB)
+    } else {
+        format!("{size:.0} B")
+    }
+}
+
+fn provenance_panel(ui: &mut Ui, record: &manifest::PostRecord) -> bool {
+    let mut copy = false;
+    let mut edit_reason = false;
+    Frame::NONE
+        .fill(ui.visuals().widgets.inactive.bg_fill)
+        .corner_radius(12.0)
+        .inner_margin(Margin::symmetric(16, 13))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(
+                    RichText::new("Custody record").size(13.0).strong(),
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Copy report").clicked() {
+                        copy = true;
+                    }
+                    if ui.small_button("Edit reason").clicked() {
+                        edit_reason = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let total = record.files.iter().map(|file| file.size).sum::<u64>();
+            let present = record.files.iter().filter(|file| file.present).count();
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Captured {} | {present}/{} files | {}",
+                        format_unix(record.captured_at),
+                        record.files.len(),
+                        format_bytes(total)
+                    ))
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+                )
+                .wrap(),
+            );
+            if record.expected_duration > 0.0 {
+                ui.add(egui::Label::new(
+                    RichText::new(format!(
+                        "Source duration: {:.1}s",
+                        record.expected_duration
+                    ))
+                    .size(10.5)
+                    .color(ui.visuals().weak_text_color()),
+                ));
+            }
+            if record.human_reason.is_empty() || record.human_reason == "unrecorded" {
+                ui.add(egui::Label::new(
+                    RichText::new("Reason: unrecorded (not inferred)")
+                        .size(11.0)
+                        .color(Color32::from_rgb(214, 170, 92)),
+                ));
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Reason: {}", record.human_reason))
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .wrap(),
+                );
+            }
+            if record.files.iter().any(|file| !file.present) {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("One or more recorded files are missing from disk.")
+                            .size(11.0)
+                            .color(Color32::from_rgb(214, 170, 92)),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(5.0);
+            for file in record.files.iter().filter(|file| file.present).take(8) {
+                let hash = file
+                    .hash
+                    .as_deref()
+                    .map(|hash| hash.chars().take(12).collect::<String>())
+                    .unwrap_or_else(|| "unhashed".to_owned());
+                ui.add(egui::Label::new(
+                    RichText::new(format!(
+                        "{} | {} | {hash}",
+                        file.kind,
+                        format_bytes(file.size)
+                    ))
+                    .size(10.5)
+                    .color(ui.visuals().weak_text_color()),
+                ));
+            }
+            ui.add_space(4.0);
+            match &record.transform {
+                Some(transform) => ui.add(egui::Label::new(
+                    RichText::new(format!(
+                        "Transform: {} on {}",
+                        transform.tool,
+                        format_unix(transform.completed_at)
+                    ))
+                    .size(10.5)
+                    .color(ui.visuals().weak_text_color()),
+                )),
+                None => ui.add(egui::Label::new(
+                    RichText::new("Transform: none recorded")
+                        .size(10.5)
+                        .color(ui.visuals().weak_text_color()),
+                )),
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(match record.verified_at {
+                        Some(at) => format!("Last verified: {}", format_unix(at)),
+                        None => "Last verified: never. Run Verify files in Settings > Health."
+                            .to_owned(),
+                    })
+                    .size(10.5)
+                    .color(ui.visuals().weak_text_color()),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Attestation: self-attested by Seshat. This detects accidental drift, not a compromised process.",
+                    )
+                    .size(10.0)
+                    .color(ui.visuals().weak_text_color()),
+                )
+                .wrap(),
+            );
+        });
+    if copy {
+        let mut report = String::new();
+        report.push_str("Seshat custody record\n");
+        report.push_str("Attestation: self_attested\n");
+        report.push_str(&format!("Title: {}\n", record.title));
+        report.push_str(&format!("Source: {}\n", record.source_url));
+        report.push_str(&format!("Captured: {}\n", format_unix(record.captured_at)));
+        report.push_str(&format!("Reason: {}\n", record.human_reason));
+        if record.expected_duration > 0.0 {
+            report.push_str(&format!(
+                "Expected duration: {:.1}s\n",
+                record.expected_duration
+            ));
+        }
+        for file in &record.files {
+            report.push_str(&format!(
+                "File: {} | {} | {} | present={} | sha256={}\n",
+                file.kind,
+                file.path,
+                format_bytes(file.size),
+                file.present,
+                file.hash.as_deref().unwrap_or("none")
+            ));
+        }
+        if let Some(transform) = &record.transform {
+            report.push_str(&format!(
+                "Transform: {} | {} | {}\n",
+                transform.tool,
+                format_unix(transform.completed_at),
+                transform.command
+            ));
+        }
+        if let Some(at) = record.verified_at {
+            report.push_str(&format!("Verified: {}\n", format_unix(at)));
+        }
+        ui.ctx().copy_text(report);
+    }
+    edit_reason
 }
 
 fn update_primary_button(ui: &mut Ui, label: &str, dark: bool) -> egui::Response {

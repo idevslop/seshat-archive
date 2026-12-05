@@ -380,6 +380,25 @@ fn save_jpeg_atomically(image: &image::RgbaImage, destination: &Path) -> bool {
     fs::rename(&temporary, destination).is_ok()
 }
 
+fn save_dynamic_atomically(image: &image::DynamicImage, destination: &Path) -> bool {
+    let Some(file_name) = destination.file_name() else {
+        return false;
+    };
+    let temporary = destination.with_file_name(format!("{}.tmp.jpg", file_name.to_string_lossy()));
+    if image.save(&temporary).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    let valid = fs::metadata(&temporary)
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false);
+    if !valid {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    fs::rename(&temporary, destination).is_ok()
+}
+
 fn needs_card_thumbnail(source: &Path) -> bool {
     let Ok((width, height)) = image::image_dimensions(source) else {
         return false;
@@ -395,7 +414,7 @@ fn generate_card_thumbs(jobs: &[(String, PathBuf, PathBuf)]) {
     let workers = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(4)
-        .min(8);
+        .min(4);
     let chunk = jobs.len().div_ceil(workers).max(1);
     std::thread::scope(|scope| {
         for slice in jobs.chunks(chunk) {
@@ -417,13 +436,33 @@ fn generate_gallery_thumbs(jobs: &[(String, PathBuf, PathBuf)]) {
     let workers = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(4)
-        .min(8);
+        .min(4);
     let chunk = jobs.len().div_ceil(workers).max(1);
     std::thread::scope(|scope| {
         for slice in jobs.chunks(chunk) {
             scope.spawn(move || {
                 for (_, source, destination) in slice {
                     let _ = ensure_gallery_image(source, destination);
+                }
+            });
+        }
+    });
+}
+
+fn generate_display_images(jobs: &[(String, PathBuf, PathBuf)]) {
+    if jobs.is_empty() {
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(4)
+        .min(4);
+    let chunk = jobs.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for slice in jobs.chunks(chunk) {
+            scope.spawn(move || {
+                for (_, source, destination) in slice {
+                    let _ = ensure_display_image(source, destination);
                 }
             });
         }
@@ -453,7 +492,7 @@ fn ensure_display_image(source: &Path, destination: &Path) -> bool {
     } else {
         image
     };
-    display.save(destination).is_ok()
+    save_dynamic_atomically(&display, destination)
 }
 
 fn ensure_gallery_image(source: &Path, destination: &Path) -> bool {
@@ -672,6 +711,7 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
     let mut posts = Vec::new();
     let mut thumb_jobs: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     let mut gallery_jobs: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut display_jobs: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     for (post_id, raw_post) in raw_posts {
         let attrs = raw_post.get("attributes").unwrap_or(&Value::Null);
         let post_file = attrs.get("post_file").unwrap_or(&Value::Null);
@@ -765,9 +805,10 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
 
         let image = if let Some(path) = &local_image_path {
             let display_cache = cache_dir.join(format!("display_{post_id}.jpg"));
-            if ensure_display_image(path, &display_cache) {
+            if cache_is_current(path, &display_cache) {
                 Some(ImageSource::Local(display_cache))
             } else {
+                display_jobs.push((post_id.clone(), path.clone(), display_cache));
                 Some(ImageSource::Local(path.clone()))
             }
         } else if !large_url.is_empty() {
@@ -819,10 +860,14 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
         let dimension_source = local_image_path
             .as_deref()
             .or_else(|| cached_remote_ok.then_some(cached_remote.as_path()));
-        let (width, height) = dimension_source
-            .and_then(|path| image::image_dimensions(path).ok())
-            .filter(|(width, height)| *width > 0 && *height > 0)
-            .unwrap_or((width, height));
+        let (width, height) = if width == 0 || height == 0 {
+            dimension_source
+                .and_then(|path| image::image_dimensions(path).ok())
+                .filter(|(width, height)| *width > 0 && *height > 0)
+                .unwrap_or((width, height))
+        } else {
+            (width, height)
+        };
         let patreon_url = get_str(attrs, "url");
         let search_text = format!(
             "{} {} {} {} {}",
@@ -877,6 +922,19 @@ fn build_channel(channel_path: &Path, cache_dir: &Path) -> Option<ChannelBuild> 
         if let Some(destination) = gallery_paths.get(post.id.as_str()) {
             if destination.is_file() {
                 post.gallery = Some(ImageSource::Local((*destination).clone()));
+            }
+        }
+    }
+
+    generate_display_images(&display_jobs);
+    let display_paths = display_jobs
+        .iter()
+        .map(|(id, _, destination)| (id.as_str(), destination))
+        .collect::<HashMap<_, _>>();
+    for post in &mut posts {
+        if let Some(destination) = display_paths.get(post.id.as_str()) {
+            if destination.is_file() {
+                post.image = Some(ImageSource::Local((*destination).clone()));
             }
         }
     }

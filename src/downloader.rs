@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::SystemTime;
@@ -537,6 +538,12 @@ fn collect_streams(directory: &Path, since: SystemTime, output: &mut Vec<PathBuf
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            if path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("quarantine"))
+            {
+                continue;
+            }
             collect_streams(&path, since, output, depth - 1);
             continue;
         }
@@ -574,6 +581,240 @@ fn remove_stream_files(stream: &Path) {
     }
 }
 
+fn quarantine_stream(stream: &Path) -> Option<PathBuf> {
+    let directory = stream.parent()?.join("quarantine");
+    fs::create_dir_all(&directory).ok()?;
+    let name = stream.file_name()?.to_string_lossy().into_owned();
+    let mut target = directory.join(&name);
+    if target.exists() {
+        let stamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        target = directory.join(format!("{stamp}-{name}"));
+    }
+    fs::rename(stream, &target).ok()?;
+    for extension in ["ts", "m4s", "dwnldtmp"] {
+        let sidecar = stream.with_extension(extension);
+        if sidecar.is_file() {
+            if let Some(name) = sidecar.file_name() {
+                let _ = fs::rename(&sidecar, directory.join(name));
+            }
+        }
+    }
+    Some(target)
+}
+
+#[cfg(windows)]
+fn run_ffmpeg(command: &mut Command) -> Result<std::process::Output, String> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
+    const TIMEOUT_MS: u32 = 10 * 60 * 1000;
+
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let reader = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stderr.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if !job.is_null() {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.ProcessMemoryLimit = MEMORY_LIMIT;
+            let _ = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let _ = AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
+        }
+
+        let wait = WaitForSingleObject(child.as_raw_handle() as HANDLE, TIMEOUT_MS);
+        if wait == WAIT_TIMEOUT {
+            if !job.is_null() {
+                let _ = TerminateJobObject(job, 1);
+            }
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(|error| error.to_string())?;
+        if !job.is_null() {
+            let _ = CloseHandle(job);
+        }
+        let stderr = reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        Ok(std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn run_ffmpeg(command: &mut Command) -> Result<std::process::Output, String> {
+    command.output().map_err(|error| error.to_string())
+}
+
+fn validate_media(output: &Path, ffmpeg: &Path) -> Result<f64, String> {
+    let metadata = fs::metadata(output).map_err(|error| error.to_string())?;
+    if metadata.len() == 0 {
+        return Err("output file was empty".to_owned());
+    }
+    let ffprobe = ffmpeg.with_file_name("ffprobe.exe");
+    if !ffprobe.is_file() {
+        return Ok(0.0);
+    }
+    let result = Command::new(&ffprobe)
+        .arg("-v")
+        .arg("error")
+        .arg("-show_entries")
+        .arg("format=duration")
+        .arg("-of")
+        .arg("default=noprint_wrappers=1:nokey=1")
+        .arg(output)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !result.status.success() {
+        return Err(format!("ffprobe failed: {}", tail(&result.stderr, 160)));
+    }
+    let text = String::from_utf8_lossy(&result.stdout);
+    let duration = text
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("ffprobe returned no duration: {}", text.trim()))?;
+    if duration <= 0.0 {
+        return Err("ffprobe reported zero duration".to_owned());
+    }
+    Ok(duration)
+}
+
+fn post_id_from_stream(stream: &Path) -> Option<String> {
+    let name = stream.file_name()?.to_string_lossy().to_lowercase();
+    let stem = name.strip_suffix(".m3u8")?;
+    let id = stem.strip_suffix("_post_video")?;
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn channel_root(stream: &Path) -> Option<PathBuf> {
+    let mut directory = stream.parent()?;
+    for _ in 0..=4 {
+        if fs::read_dir(directory)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                name.starts_with("page_") && name.ends_with(".json")
+            })
+        {
+            return Some(directory.to_path_buf());
+        }
+        directory = directory.parent()?;
+    }
+    None
+}
+
+fn read_page_durations(channel: &Path) -> HashMap<String, f64> {
+    let mut durations = HashMap::new();
+    let Ok(entries) = fs::read_dir(channel) else {
+        return durations;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if !name.starts_with("page_") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(page) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(posts) = page.get("data").and_then(Value::as_array) else {
+            continue;
+        };
+        for post in posts {
+            let id = post.get("id").and_then(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| value.as_u64().map(|number| number.to_string()))
+            });
+            let Some(id) = id else {
+                continue;
+            };
+            let post_file = post
+                .get("attributes")
+                .and_then(|attrs| attrs.get("post_file"));
+            let duration = post_file
+                .and_then(|file| file.get("duration"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let url = post_file
+                .and_then(|file| file.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if duration > 0.0 && url.ends_with(".m3u8") {
+                durations.insert(id, duration);
+            }
+        }
+    }
+    durations
+}
+
+fn expected_duration_for(
+    stream: &Path,
+    cache: &mut HashMap<PathBuf, HashMap<String, f64>>,
+) -> Option<f64> {
+    let post_id = post_id_from_stream(stream)?;
+    let root = channel_root(stream)?;
+    let durations = cache
+        .entry(root.clone())
+        .or_insert_with(|| read_page_durations(&root));
+    durations.get(&post_id).copied()
+}
+
+fn duration_mismatch(actual: f64, expected: f64) -> Option<String> {
+    if actual <= 0.0 || expected <= 0.0 {
+        return None;
+    }
+    let tolerance = (expected * 0.01).clamp(2.0, 30.0);
+    if (actual - expected).abs() > tolerance {
+        Some(format!(
+            "duration {actual:.1}s does not match source {expected:.1}s (tolerance {tolerance:.1}s)"
+        ))
+    } else {
+        None
+    }
+}
+
 fn run_conversion(
     mut streams: Vec<PathBuf>,
     ffmpeg: PathBuf,
@@ -589,6 +830,7 @@ fn run_conversion(
 
     let mut converted = 0_usize;
     let mut failures = Vec::new();
+    let mut expected_cache: HashMap<PathBuf, HashMap<String, f64>> = HashMap::new();
     for (index, stream) in streams.iter().enumerate() {
         let name = stream
             .file_name()
@@ -623,34 +865,85 @@ fn run_conversion(
             .arg("+faststart")
             .arg(&output);
         windows_no_console(&mut command);
-        match command.output() {
-            Ok(result) if result.status.success() => {
-                let valid = output
-                    .metadata()
-                    .map(|metadata| metadata.len() > 0)
-                    .unwrap_or(false);
-                if valid {
-                    converted += 1;
-                    if delete_sources {
-                        remove_stream_files(stream);
+        match run_ffmpeg(&mut command) {
+            Ok(result) if result.status.success() => match validate_media(&output, &ffmpeg) {
+                Ok(actual) => {
+                    let mismatch = expected_duration_for(stream, &mut expected_cache)
+                        .and_then(|expected| duration_mismatch(actual, expected));
+                    if let Some(reason) = mismatch {
+                        let _ = fs::remove_file(&output);
+                        let quarantined = quarantine_stream(stream).is_some();
+                        failures.push(format!(
+                            "{name}: {reason}{}",
+                            if quarantined {
+                                " (source quarantined)"
+                            } else {
+                                ""
+                            }
+                        ));
+                    } else {
+                        converted += 1;
+                        if delete_sources {
+                            remove_stream_files(stream);
+                        }
                     }
-                } else {
-                    failures.push(format!("{name}: output file was empty"));
                 }
+                Err(reason) => {
+                    let _ = fs::remove_file(&output);
+                    let quarantined = quarantine_stream(stream).is_some();
+                    failures.push(format!(
+                        "{name}: {reason}{}",
+                        if quarantined {
+                            " (source quarantined)"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+            },
+            Ok(result) => {
+                let _ = fs::remove_file(&output);
+                let quarantined = quarantine_stream(stream).is_some();
+                failures.push(format!(
+                    "{name}: {}{}",
+                    tail(&result.stderr, 160),
+                    if quarantined {
+                        " (source quarantined)"
+                    } else {
+                        ""
+                    }
+                ));
             }
-            Ok(result) => failures.push(format!("{name}: {}", tail(&result.stderr, 160))),
             Err(error) => failures.push(format!("{name}: {error}")),
         }
     }
 
     let _ = sender.send(ConvertEvent::Progress(1.0, "Finishing...".to_owned()));
-    if failures.is_empty() || converted > 0 {
+    if failures.is_empty() {
         let _ = sender.send(ConvertEvent::Done(Ok(converted)));
     } else {
-        let _ = sender.send(ConvertEvent::Done(Err(format!(
-            "No streams could be converted. The temporary links may have expired. {}",
-            failures.first().cloned().unwrap_or_default()
-        ))));
+        let detail = failures
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        let more = if failures.len() > 3 {
+            format!(" (+{} more)", failures.len() - 3)
+        } else {
+            String::new()
+        };
+        let message = if converted == 0 {
+            format!(
+                "No streams could be converted. The temporary links may have expired. {detail}{more}"
+            )
+        } else {
+            format!(
+                "Archived {converted} stream(s), but {} failed: {detail}{more}",
+                failures.len()
+            )
+        };
+        let _ = sender.send(ConvertEvent::Done(Err(message)));
     }
 }
 

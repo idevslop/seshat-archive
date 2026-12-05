@@ -116,6 +116,7 @@ pub struct Catalog {
     pub posts: Vec<Post>,
     channel_index: HashMap<String, usize>,
     post_index: HashMap<String, usize>,
+    latest_by_channel: HashMap<String, Vec<usize>>,
 }
 
 impl Catalog {
@@ -124,17 +125,28 @@ impl Catalog {
             .iter()
             .enumerate()
             .map(|(index, channel)| (channel.id.clone(), index))
-            .collect();
+            .collect::<HashMap<_, _>>();
         let post_index = posts
             .iter()
             .enumerate()
             .map(|(index, post)| (post.id.clone(), index))
-            .collect();
+            .collect::<HashMap<_, _>>();
+        let mut latest_by_channel: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(channels.len());
+        for (index, post) in posts.iter().enumerate() {
+            let slots = latest_by_channel
+                .entry(post.channel_id.clone())
+                .or_default();
+            if slots.len() < 8 {
+                slots.push(index);
+            }
+        }
         Self {
             channels,
             posts,
             channel_index,
             post_index,
+            latest_by_channel,
         }
     }
 
@@ -156,5 +168,18 @@ impl Catalog {
 
     pub fn videos(&self) -> impl Iterator<Item = &Post> {
         self.posts.iter().filter(|post| post.has_video())
+    }
+
+    pub fn latest_for_channel<'a>(
+        &'a self,
+        channel_id: &'a str,
+        limit: usize,
+    ) -> impl Iterator<Item = &'a Post> + 'a {
+        self.latest_by_channel
+            .get(channel_id)
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .filter_map(|index| self.posts.get(*index))
     }
 }
