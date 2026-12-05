@@ -993,6 +993,7 @@ pub fn load_catalog(data_dir: &Path, cache_dir: &Path) -> Result<Catalog, String
         .map_err(|error| format!("Could not create cache folder: {error}"))?;
 
     let channel_paths = discover_channels(data_dir);
+    let discovered_ms = started.elapsed().as_millis();
     eprintln!(
         "[seshat] data={} cache={} channel folders={}",
         data_dir.display(),
@@ -1043,6 +1044,7 @@ pub fn load_catalog(data_dir: &Path, cache_dir: &Path) -> Result<Catalog, String
     let mut channels = Vec::new();
     let mut posts = Vec::new();
     let mut mirror_jobs = Vec::new();
+    let built_ms = started.elapsed().as_millis();
     for (index, built) in builds.into_iter().enumerate() {
         if let Some(ChannelBuild {
             channel,
@@ -1071,14 +1073,23 @@ pub fn load_catalog(data_dir: &Path, cache_dir: &Path) -> Result<Catalog, String
             .cmp(&a.latest_at)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+    let sorted_ms = started.elapsed().as_millis();
 
     spawn_mirror(mirror_jobs);
+    let catalog = Catalog::new(channels, posts);
+    crate::bench_write(
+        "bench-catalog-phases.txt",
+        &format!(
+            "discover_ms={discovered_ms}\nbuild_ms={built_ms}\nsorted_ms={sorted_ms}\ntotal_ms={}\n",
+            started.elapsed().as_millis()
+        ),
+    );
     eprintln!(
         "[seshat] catalog loaded in {:.2}s: {} channels, {} posts",
         started.elapsed().as_secs_f64(),
-        channels.len(),
-        posts.len()
+        catalog.channels.len(),
+        catalog.posts.len()
     );
 
-    Ok(Catalog::new(channels, posts))
+    Ok(catalog)
 }

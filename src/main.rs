@@ -46,6 +46,66 @@ const DARK_SURFACE_2: Color32 = Color32::from_rgb(42, 42, 42);
 const DEFAULT_DATA_DIR: &str = r"C:\Patreon";
 
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static BENCH_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static FIRST_FRAME_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ARCHIVE_FRAME_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn bench_enabled() -> bool {
+    *BENCH_ENABLED.get_or_init(|| std::env::var_os("SESHAT_BENCH").is_some())
+}
+
+pub(crate) fn bench_write(name: &str, contents: &str) {
+    if !bench_enabled() {
+        return;
+    }
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        let folder = PathBuf::from(app_data).join("SeshatArchive");
+        let _ = fs::create_dir_all(&folder);
+        let _ = fs::write(folder.join(name), contents);
+    }
+}
+
+struct BenchFrame {
+    first: bool,
+    archive: bool,
+    started: Instant,
+}
+
+impl BenchFrame {
+    fn start(archive_ready: bool) -> Self {
+        let enabled = bench_enabled();
+        let first = enabled && !FIRST_FRAME_DONE.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let archive = enabled
+            && archive_ready
+            && !ARCHIVE_FRAME_DONE.swap(true, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            first,
+            archive,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for BenchFrame {
+    fn drop(&mut self) {
+        if !self.first && !self.archive {
+            return;
+        }
+        let total_ms = PROCESS_START
+            .get()
+            .map(|start| start.elapsed().as_millis())
+            .unwrap_or(0);
+        let frame_ms = self.started.elapsed().as_millis();
+        let contents = format!("total_ms={total_ms}\nframe_ms={frame_ms}\n");
+        if self.first {
+            bench_write("bench-first-frame.txt", &contents);
+        }
+        if self.archive {
+            bench_write("bench-archive-frame.txt", &contents);
+        }
+    }
+}
 
 fn write_ready_marker() {
     if std::env::var_os("SESHAT_BENCH").is_none() {
@@ -383,8 +443,14 @@ fn directory_size(path: &Path) -> u64 {
 fn start_catalog_load(data_dir: PathBuf, cache_dir: PathBuf) -> Receiver<Result<Catalog, String>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let started = Instant::now();
         downloader::cleanup_placeholders(&data_dir);
-        let _ = sender.send(catalog::load_catalog(&data_dir, &cache_dir));
+        let result = catalog::load_catalog(&data_dir, &cache_dir);
+        bench_write(
+            "bench-catalog.txt",
+            &format!("catalog_ms={}\n", started.elapsed().as_millis()),
+        );
+        let _ = sender.send(result);
     });
     receiver
 }
@@ -917,7 +983,12 @@ impl SeshatApp {
         let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cache");
         let player = player::find_player_for(&player_pref);
 
-        let update_check = Some(update::start_check());
+        let update_check = if bench_enabled() {
+            None
+        } else {
+            Some(update::start_check())
+        };
+        let update_checking = update_check.is_some();
         let catalog_load = Some(start_catalog_load(data_dir.clone(), cache_dir.clone()));
         let logo_star = load_logo_texture(
             &cc.egui_ctx,
@@ -980,7 +1051,7 @@ impl SeshatApp {
             patreon_status_checked: Instant::now(),
             patreon_login_check: Some(browser::start_saved_login_check()),
             update_check,
-            update_checking: true,
+            update_checking,
             update_manual: false,
             update_release: None,
             update_download: None,
@@ -3432,6 +3503,15 @@ impl SeshatApp {
                         manifest::TRANSFORM_COMMAND,
                     );
                 }
+                bench_write(
+                    "bench-catalog-meta.txt",
+                    &format!(
+                        "channels={}\nposts={}\nvideos={}\n",
+                        self.catalog.channels.len(),
+                        self.catalog.posts.len(),
+                        self.catalog.videos().count()
+                    ),
+                );
                 write_ready_marker();
                 ctx.request_repaint();
             }
@@ -7087,6 +7167,7 @@ impl SeshatApp {
 
 impl eframe::App for SeshatApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let _bench_frame = BenchFrame::start(!self.catalog_loading);
         let ctx = ui.ctx().clone();
         if self.settings_open
             || self.download_open
@@ -7105,7 +7186,7 @@ impl eframe::App for SeshatApp {
         self.tick_watch_progress();
         self.poll_patreon_login(&ctx);
         self.poll_cache_size(&ctx);
-        if !self.catalog_loading && !self.startup_updates_started {
+        if !self.catalog_loading && !self.startup_updates_started && !bench_enabled() {
             self.startup_updates_started = true;
             self.enqueue_auto_updates(false);
         }
