@@ -82,6 +82,14 @@ impl Post {
         self.kind == PostKind::Video && self.video_path.is_some()
     }
 
+    pub fn has_archived_video(&self) -> bool {
+        self.kind == PostKind::Video
+            && self.video_path.as_ref().is_some_and(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
+            })
+    }
+
     pub fn duration_label(&self) -> String {
         if self.duration <= 0.0 {
             return String::new();

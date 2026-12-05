@@ -577,11 +577,11 @@ pub fn open_login() -> Result<(), String> {
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
+        .arg("--start-maximized")
         .arg("--new-window")
         .arg("https://www.patreon.com/login")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    windows_no_console(&mut command);
     command
         .spawn()
         .map_err(|error| format!("Could not open Chrome: {error}"))?;

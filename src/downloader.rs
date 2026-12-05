@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -39,6 +39,7 @@ pub enum InstallEvent {
 }
 
 pub enum RunEvent {
+    Progress(f32, String),
     Done(Result<PathBuf, String>),
 }
 
@@ -502,30 +503,107 @@ pub fn start_download(
             command.current_dir(parent);
         }
         windows_no_console(&mut command);
-        let result = match command.output() {
-            Ok(output) if output.status.success() => {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging);
+                let _ = sender.send(RunEvent::Done(Err(format!(
+                    "Could not start PatreonDownloader: {error}"
+                ))));
+                return;
+            }
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        if let Some(stdout) = stdout {
+            spawn_progress_reader(stdout, sender.clone());
+        }
+        let stderr_reader = stderr.map(|stderr| spawn_stderr_reader(stderr, sender.clone()));
+        let status = child.wait();
+        let stderr_text = stderr_reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        let result = match status {
+            Ok(status) if status.success() => {
+                let _ = sender.send(RunEvent::Progress(0.99, "Finalizing archive...".to_owned()));
                 finalize_import(&staging, &archive, &url, &known_channels)
             }
-            Ok(output) => {
+            Ok(status) => {
                 let _ = fs::remove_dir_all(&staging);
-                let message = tail(&output.stderr, 400);
+                let message = tail(stderr_text.as_bytes(), 400);
                 if message.is_empty() {
-                    Err(format!(
-                        "PatreonDownloader exited with status {}.",
-                        output.status
-                    ))
+                    Err(format!("PatreonDownloader exited with status {status}."))
                 } else {
                     Err(format!("PatreonDownloader failed: {message}"))
                 }
             }
             Err(error) => {
                 let _ = fs::remove_dir_all(&staging);
-                Err(format!("Could not start PatreonDownloader: {error}"))
+                Err(format!("PatreonDownloader failed: {error}"))
             }
         };
         let _ = sender.send(RunEvent::Done(result));
     });
     receiver
+}
+
+fn progress_from_line(line: &str) -> Option<(f32, String)> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("crawling...") {
+        return Some((0.01, "Crawling posts...".to_owned()));
+    }
+    if lower.contains("downloading...") {
+        return Some((0.02, "Downloading media...".to_owned()));
+    }
+    let position = line.find("Downloaded ")?;
+    let rest = &line[position + "Downloaded ".len()..];
+    let (done, total) = rest.split_once('/')?;
+    let done = done.trim().parse::<usize>().ok()?;
+    let total = total
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(':')
+        .parse::<usize>()
+        .ok()?;
+    if total == 0 {
+        return None;
+    }
+    Some((
+        (done as f32 / total as f32).clamp(0.0, 0.99),
+        format!("Downloaded {done}/{total}"),
+    ))
+}
+
+fn spawn_progress_reader<R: Read + Send + 'static>(stream: R, sender: Sender<RunEvent>) {
+    thread::spawn(move || {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if let Some((progress, message)) = progress_from_line(&line) {
+                let _ = sender.send(RunEvent::Progress(progress, message));
+            }
+        }
+    });
+}
+
+fn spawn_stderr_reader<R: Read + Send + 'static>(
+    stream: R,
+    sender: Sender<RunEvent>,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut tail = String::new();
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if let Some((progress, message)) = progress_from_line(&line) {
+                let _ = sender.send(RunEvent::Progress(progress, message));
+            }
+            tail.push_str(&line);
+            tail.push('\n');
+            if tail.len() > 4000 {
+                let cut = tail.len() - 4000;
+                tail.drain(..cut);
+            }
+        }
+        tail
+    })
 }
 
 fn collect_streams(directory: &Path, since: SystemTime, output: &mut Vec<PathBuf>, depth: usize) {
@@ -1146,6 +1224,24 @@ pub fn start_channel_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_patreon_downloader_progress_lines() {
+        let (progress, message) =
+            progress_from_line("2026-01-01 INFO Downloaded 3/10: https://example.test/file")
+                .expect("progress line");
+        assert!((progress - 0.3).abs() < 1e-6);
+        assert_eq!(message, "Downloaded 3/10");
+        assert_eq!(
+            progress_from_line("2026-01-01 INFO Downloading..."),
+            Some((0.02, "Downloading media...".to_owned()))
+        );
+        assert_eq!(
+            progress_from_line("2026-01-01 INFO Crawling..."),
+            Some((0.01, "Crawling posts...".to_owned()))
+        );
+        assert_eq!(progress_from_line("nothing useful"), None);
+    }
 
     #[test]
     fn placeholders_protect_converted_streams_and_real_playlists() {

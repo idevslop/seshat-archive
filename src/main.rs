@@ -736,6 +736,7 @@ fn discover_categories(posts: &[&Post]) -> Vec<Category> {
 struct InstallTask {
     tool: downloader::Tool,
     receiver: Receiver<downloader::InstallEvent>,
+    started: Instant,
     progress: f32,
     message: String,
 }
@@ -744,6 +745,9 @@ struct RunTask {
     receiver: Receiver<downloader::RunEvent>,
     convert: bool,
     started: SystemTime,
+    eta_started: Instant,
+    progress: f32,
+    message: String,
     ledger_id: String,
     url: String,
 }
@@ -2873,12 +2877,21 @@ impl SeshatApp {
             }
         }
 
-        if let Some(task) = self.run_task.take() {
+        if let Some(mut task) = self.run_task.take() {
             active = true;
-            let finished = match task.receiver.try_recv() {
-                Ok(downloader::RunEvent::Done(result)) => Some(result),
-                Err(_) => None,
-            };
+            let mut finished = None;
+            while let Ok(event) = task.receiver.try_recv() {
+                match event {
+                    downloader::RunEvent::Progress(progress, message) => {
+                        task.progress = progress;
+                        task.message = message;
+                    }
+                    downloader::RunEvent::Done(result) => {
+                        finished = Some(result);
+                        break;
+                    }
+                }
+            }
             if let Some(result) = finished {
                 match result {
                     Ok(target) => {
@@ -3429,6 +3442,9 @@ impl SeshatApp {
             ),
             convert,
             started: SystemTime::now(),
+            eta_started: Instant::now(),
+            progress: 0.0,
+            message: "Starting PatreonDownloader...".to_owned(),
             ledger_id,
             url,
         });
@@ -4079,11 +4095,12 @@ impl SeshatApp {
 
                             if let Some(task) = &self.install_task {
                                 ui.add_space(10.0);
+                                let eta = format_eta(task.progress, task.started);
                                 thin_progress_bar(
                                     ui,
                                     task.progress,
                                     &format!("{}: {}", task.tool.label(), task.message),
-                                    None,
+                                    eta.as_deref(),
                                 );
                             }
 
@@ -4131,18 +4148,15 @@ impl SeshatApp {
                             ui.add_space(12.0);
                         }
 
-                        if self.run_task.is_some() {
+                        if let Some(task) = &self.run_task {
                             ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("PatreonDownloader is running...")
-                                            .size(11.5)
-                                            .color(visuals.weak_text_color()),
-                                    ),
-                                );
-                            });
+                            let eta = format_eta(task.progress, task.eta_started);
+                            thin_progress_bar(
+                                ui,
+                                task.progress,
+                                &task.message,
+                                eta.as_deref(),
+                            );
                         }
 
                         if let Some(task) = &self.convert_task {
@@ -4268,15 +4282,11 @@ impl SeshatApp {
             });
 
         if sign_in {
-            if self.run_task.is_some() || self.update_task.is_some() {
-                self.notify("Wait for the current download to finish before signing in.");
-            } else {
-                match browser::open_login() {
-                    Ok(()) => self.notify(
-                        "Chrome opened for Patreon sign-in. Log in, then close the Chrome window.",
-                    ),
-                    Err(error) => self.notify(error),
-                }
+            match browser::open_login() {
+                Ok(()) => self.notify(
+                    "Chrome opened for Patreon sign-in. Log in, then close the Chrome window.",
+                ),
+                Err(error) => self.notify(error),
             }
         }
         if forget_sign_in {
@@ -4300,6 +4310,7 @@ impl SeshatApp {
                 self.install_task = Some(InstallTask {
                     tool,
                     receiver: downloader::start_install(tool),
+                    started: Instant::now(),
                     progress: 0.0,
                     message: "Starting...".to_owned(),
                 });
@@ -4782,6 +4793,7 @@ impl SeshatApp {
             self.install_task = Some(InstallTask {
                 tool: downloader::Tool::Ffmpeg,
                 receiver: downloader::start_install(downloader::Tool::Ffmpeg),
+                started: Instant::now(),
                 progress: 0.0,
                 message: "Starting...".to_owned(),
             });
@@ -6102,6 +6114,7 @@ impl SeshatApp {
         let mut next_view = None;
         let mut play = false;
         let mut toggle_bookmark = false;
+        let mut download_post = false;
         let mut edit_reason = false;
 
         ui.horizontal_top(|ui| {
@@ -6149,6 +6162,42 @@ impl SeshatApp {
                             {
                                 ui.ctx()
                                     .open_url(OpenUrl::new_tab(post.patreon_url.clone()));
+                            }
+                            if post.kind == PostKind::Video {
+                                let downloading = self
+                                    .run_task
+                                    .as_ref()
+                                    .is_some_and(|task| task.url == post.patreon_url);
+                                if downloading {
+                                    ui.add(egui::Label::new(
+                                        RichText::new("Downloading...")
+                                            .size(11.5)
+                                            .color(ui.visuals().weak_text_color()),
+                                    ));
+                                } else if post.has_archived_video() {
+                                    ui.add(
+                                        egui::Button::new(
+                                            RichText::new("Downloaded")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(Color32::from_rgb(105, 196, 128)),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("This video is already archived as MP4.");
+                                } else if !post.patreon_url.is_empty() {
+                                    let response = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Download").size(11.5).strong(),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Download this video to the archive.");
+                                    if response.clicked() {
+                                        download_post = true;
+                                    }
+                                }
                             }
                             if post.has_video()
                                 && bookmark_button(ui, self.watch_state.is_bookmarked(&post.id))
@@ -6278,6 +6327,16 @@ impl SeshatApp {
 
         if toggle_bookmark {
             self.toggle_bookmark(&post.id);
+        }
+        if download_post {
+            if self.ffmpeg_exe.is_none() {
+                self.notify(
+                    "Install FFmpeg from the Download modal before downloading a video for the archive.",
+                );
+            } else {
+                let url = post.patreon_url.clone();
+                self.begin_download_caused(&url, true, None);
+            }
         }
         if edit_reason {
             if let Some(record) = &data.provenance {
